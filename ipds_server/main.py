@@ -1,0 +1,228 @@
+"""IPDS Test Server — main entry point."""
+
+import asyncio
+import logging
+import sys
+
+import uvicorn
+
+from config import load_config
+from server.tcp_server import TCPServer
+from server.dispatcher import Dispatcher
+from web.api import create_app
+from protocol.constants import BusinessType, WorkStatus, ErrorCode
+from protocol.heartbeat import parse_heartbeat_data, build_heartbeat_response
+from protocol.models import HeartbeatData
+from protocol.auth import parse_auth_request, build_auth_response
+from protocol.ip_phone import parse_ip_phone_packet, build_ip_phone_response
+
+# ── Logging setup ──────────────────────────────────────────────
+
+class ColorFormatter(logging.Formatter):
+    """Colored console output for different log levels."""
+
+    COLORS = {
+        logging.DEBUG: "\033[36m",     # cyan
+        logging.INFO: "\033[32m",      # green
+        logging.WARNING: "\033[33m",   # yellow
+        logging.ERROR: "\033[31m",     # red
+        logging.CRITICAL: "\033[35m",  # magenta
+    }
+    RESET = "\033[0m"
+
+    def format(self, record):
+        color = self.COLORS.get(record.levelno, "")
+        record.levelname = f"{color}{record.levelname}{self.RESET}"
+        return super().format(record)
+
+
+def setup_logging(level: int = logging.DEBUG):
+    """Configure colored console logging."""
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(
+        ColorFormatter(
+            fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%H:%M:%S",
+        )
+    )
+    root = logging.getLogger()
+    root.setLevel(level)
+    root.addHandler(handler)
+
+
+# ── Business handlers (placeholder — filled in Phase 3-6) ──────
+
+async def handle_heartbeat(conn, packet_data):
+    """Handle heartbeat packets (Phase 3)."""
+    logger = logging.getLogger("ipds.handler")
+    body = packet_data.get("body")
+
+    # Parse heartbeat data
+    hb_result = parse_heartbeat_data(body.data)
+    if not hb_result.success:
+        logger.warning(f"[{conn.remote_addr}] Heartbeat parse error: {hb_result.error}")
+        return
+
+    hb: HeartbeatData = hb_result.data
+
+    # Update connection logical address from source_code (数据源对象编码)
+    if body.source_code:
+        conn.physical_addr = body.source_code  # Store as logical address
+
+    # Log heartbeat details (DEBUG only — web shows them)
+    status_name = WorkStatus(hb.work_status).name if hb.work_status in (1, 2, 3) else f"unknown({hb.work_status})"
+    logger.debug(
+        f"[{conn.physical_addr or conn.remote_addr}] Heartbeat | "
+        f"status={status_name} | first_register={'Y' if hb.first_register else 'N'} | "
+        f"logical_addr={body.source_code}"
+    )
+
+    # Log extension data if present
+    if hb.ext_data:
+        ext_hex = hb.ext_data.hex()
+        logger.debug(f"  扩展数据(hex): {ext_hex}")
+        # Try JSON parse
+        try:
+            import json
+            ext_json = json.loads(hb.ext_data.decode("utf-8"))
+            logger.debug(f"  扩展数据(json): {ext_json}")
+        except Exception:
+            pass
+
+    # Send heartbeat response with timestamp
+    response = build_heartbeat_response(conn.next_session_id())
+    await conn.send_packet(response)
+
+
+async def handle_broadcast_start(conn, packet_data):
+    """Handle broadcast start (Phase 4)."""
+    logger = logging.getLogger("ipds.handler")
+    logger.info(f"[{conn.physical_addr or conn.remote_addr}] 📡 Broadcast START received")
+    # TODO: Phase 4
+
+
+async def handle_broadcast_stop(conn, packet_data):
+    """Handle broadcast stop (Phase 4)."""
+    logger = logging.getLogger("ipds.handler")
+    logger.info(f"[{conn.physical_addr or conn.remote_addr}] 📡 Broadcast STOP received")
+    # TODO: Phase 4
+
+
+async def handle_auth(conn, packet_data):
+    """Handle authentication requests (Phase 5)."""
+    logger = logging.getLogger("ipds.handler")
+    body = packet_data.get("body")
+
+    # Parse auth request
+    auth_result = parse_auth_request(body.data)
+    if not auth_result.success:
+        logger.warning(f"[{conn.remote_addr}] Auth parse error: {auth_result.error}")
+        response = build_auth_response(conn.next_session_id(), False, "认证请求解析失败")
+        await conn.send_packet(response)
+        return
+
+    auth: AuthRequestData = auth_result.data
+    logger.info(
+        f"[{conn.remote_addr}] 🔐 Auth request | "
+        f"用户={auth.username} | 物理码={auth.physical_code}"
+    )
+
+    # Verify credentials against config
+    if auth.username == config.auth_username and auth.password == config.auth_password:
+        conn.auth_status = True
+        logger.info(f"[{conn.physical_addr or conn.remote_addr}] ✅ Auth SUCCESS")
+        response = build_auth_response(conn.next_session_id(), True, "认证成功")
+    else:
+        conn.auth_status = False
+        logger.warning(f"[{conn.physical_addr or conn.remote_addr}] ❌ Auth FAILED")
+        response = build_auth_response(conn.next_session_id(), False, "用户名或密码错误")
+
+    await conn.send_packet(response)
+
+
+async def handle_ip_phone(conn, ip_phone_data):
+    """Handle IP Phone packets (Phase 6)."""
+    logger = logging.getLogger("ipds.handler")
+
+    ip_hdr = ip_phone_data.get("header")
+    ip_data = ip_phone_data.get("data")
+
+    if not ip_data:
+        logger.warning(f"[{conn.remote_addr}] IP Phone parse error: no data")
+        return
+
+    # Log IP Phone details
+    logger.info(
+        f"[{conn.physical_addr or conn.remote_addr}] 🎤 IP话筒 | "
+        f"EBM_ID={ip_data.ebm_id} | 音量={ip_data.volume} | "
+        f"级别={ip_data.ebm_level} | 资源数={ip_data.resource_code_number}"
+    )
+
+    # Log resource codes
+    if ip_data.resource_codes:
+        for i, rc in enumerate(ip_data.resource_codes):
+            logger.debug(f"  资源编码[{i}]: {rc}")
+
+    # Send IP Phone response (back_code=0 for success)
+    response = build_ip_phone_response(back_code=0, back_data=b"OK")
+    await conn.send_packet(response)
+
+
+# ── Main ───────────────────────────────────────────────────────
+
+async def main():
+    config = load_config()
+    setup_logging()
+
+    logger = logging.getLogger("ipds")
+    logger.info("=" * 50)
+    logger.info("IPDS Test Server starting...")
+    logger.info(f"  TCP:  {config.tcp_host}:{config.tcp_port}")
+    logger.info(f"  Web:  {config.web_host}:{config.web_port}")
+    logger.info(f"  Auth: {config.auth_username}/***")
+    logger.info(f"  HB timeout: {config.heartbeat_timeout}s")
+    logger.info("=" * 50)
+
+    # Create dispatcher and register handlers
+    dispatcher = Dispatcher(config)
+    dispatcher.register(BusinessType.HEARTBEAT, handle_heartbeat)
+    dispatcher.register(BusinessType.START, handle_broadcast_start)
+    dispatcher.register(BusinessType.STOP, handle_broadcast_stop)
+    dispatcher.register(BusinessType.AUTH, handle_auth)
+    dispatcher.register("ip_phone", handle_ip_phone)
+
+    # Create and start TCP server
+    tcp_server = TCPServer(config, dispatcher)
+    await tcp_server.start()
+
+    # Create and start Web server
+    web_app = create_app(tcp_server, dispatcher, config)
+    web_config = uvicorn.Config(
+        web_app,
+        host=config.web_host,
+        port=config.web_port,
+        log_level="info",
+        access_log=False,
+    )
+    web_server = uvicorn.Server(web_config)
+    web_task = asyncio.create_task(web_server.serve())
+
+    logger.info("Server running — waiting for connections...")
+    logger.info(f"Web console: http://{config.web_host}:{config.web_port}")
+    try:
+        while True:
+            await asyncio.sleep(1)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        logger.info("Shutting down...")
+    finally:
+        web_task.cancel()
+        try:
+            await web_task
+        except asyncio.CancelledError:
+            pass
+        await tcp_server.stop()
+        logger.info("Server stopped.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

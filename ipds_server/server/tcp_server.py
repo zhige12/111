@@ -1,0 +1,202 @@
+"""IPDS TCP server — manages client connections."""
+
+import asyncio
+import logging
+import time
+from typing import Optional
+
+from server.connection import Connection
+from server.dispatcher import Dispatcher
+from protocol.packet import parse_packet
+from protocol.ip_phone import is_ip_phone_packet, parse_ip_phone_packet
+
+logger = logging.getLogger(__name__)
+
+
+class TCPServer:
+    """TCP long-connection server for IPDS terminals."""
+
+    def __init__(self, config, dispatcher: Dispatcher):
+        self.config = config
+        self.dispatcher = dispatcher
+        dispatcher.tcp_server = self
+        self.connections: dict[str, Connection] = {}  # key = physical_addr
+        self._server: Optional[asyncio.Server] = None
+        self._cleanup_task: Optional[asyncio.Task] = None
+        self._stats = {
+            "total_connections": 0,
+            "total_packets_received": 0,
+            "total_packets_sent": 0,
+            "total_errors": 0,
+        }
+
+    async def start(self):
+        """Start the TCP server."""
+        self._server = await asyncio.start_server(
+            self.handle_client,
+            self.config.tcp_host,
+            self.config.tcp_port,
+        )
+        addr = self._server.sockets[0].getsockname()
+        logger.info(f"TCP server listening on {addr[0]}:{addr[1]}")
+
+        # Start background cleanup task
+        self._cleanup_task = asyncio.create_task(self._cleanup_loop())
+
+        return self._server
+
+    async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        """Handle a new client connection."""
+        remote = writer.get_extra_info("peername")
+        logger.info(f"[{remote}] New connection")
+
+        conn = Connection(reader, writer, self.config)
+        conn.on_send_packet = self.dispatcher.log_sent_packet
+        self._stats["total_connections"] += 1
+
+        # Register connection (use remote addr as temp key until physical addr is known)
+        temp_key = str(remote)
+        self.connections[temp_key] = conn
+
+        try:
+            while not conn._closed:
+                try:
+                    data = await asyncio.wait_for(reader.read(4096), timeout=60.0)
+                except asyncio.TimeoutError:
+                    # Timeout — check if still alive
+                    if not conn.is_alive():
+                        logger.warning(f"[{remote}] Heartbeat timeout, closing")
+                        break
+                    continue
+
+                if not data:
+                    logger.info(f"[{remote}] Connection closed by peer")
+                    break
+
+                self._stats["total_packets_received"] += 1
+
+                # Log raw hex for debugging (first 64 bytes)
+                logger.debug(f"[{remote}] RAW [{len(data)}B]: {data[:64].hex()}")
+
+                # Check for IP Phone protocol (0x49 header)
+                if is_ip_phone_packet(data):
+                    ip_result = parse_ip_phone_packet(data)
+                    if ip_result.success:
+                        await self.dispatcher.dispatch_ip_phone(conn, ip_result.data)
+                    else:
+                        self._stats["total_errors"] += 1
+                        logger.warning(f"[{remote}] IP Phone parse error: {ip_result.error}")
+                    continue
+
+                # Feed data to standard packet buffer (handles sticky/half packets)
+                results = conn.read_buffer.feed(data)
+
+                for result in results:
+                    if result.success:
+                        # Attach raw hex for web visualization
+                        result.data["_raw_hex"] = result.raw_bytes.hex()
+                        await self.dispatcher.dispatch(conn, result.data)
+                    else:
+                        self._stats["total_errors"] += 1
+                        logger.warning(f"[{remote}] Parse error: {result.error}")
+
+        except ConnectionResetError:
+            logger.warning(f"[{remote}] Connection reset")
+        except Exception as e:
+            self._stats["total_errors"] += 1
+            logger.exception(f"[{remote}] Unexpected error: {e}")
+        finally:
+            # Remove from connections dict
+            remove_key = conn.physical_addr or str(conn.remote_addr)
+            self.connections.pop(remove_key, None)
+            await conn.close()
+
+    def register_physical_addr(self, conn: Connection, physical_addr: str):
+        """Migrate connection key from temp remote addr to physical_addr.
+
+        Also removes any previous connection with the same physical_addr
+        (e.g. stale connection before reconnect).
+        """
+        old_key = None
+        for key, c in list(self.connections.items()):
+            if c is conn:
+                old_key = key
+            elif c.physical_addr == physical_addr:
+                # Same terminal, older connection — kick it
+                logger.info(f"[{physical_addr}] Replacing stale connection (old key={key})")
+                self.connections.pop(key, None)
+                asyncio.ensure_future(c.close())
+
+        if old_key is not None and old_key != physical_addr:
+            self.connections.pop(old_key, None)
+
+        self.connections[physical_addr] = conn
+        """Get a connection by physical address or remote address."""
+        conn = self.connections.get(physical_addr)
+        if conn:
+            return conn
+        # Fallback: search by physical_addr attribute
+        for key, conn in self.connections.items():
+            if conn.physical_addr == physical_addr:
+                return conn
+        return None
+
+    def list_connections(self) -> list[dict]:
+        """Return list of all active connections (for Web API)."""
+        return [conn.to_dict() for conn in self.connections.values()]
+
+    def cleanup_dead_connections(self):
+        """Remove connections that have exceeded heartbeat timeout."""
+        dead = []
+        for key, conn in list(self.connections.items()):
+            if not conn.is_alive():
+                dead.append(key)
+
+        for key in dead:
+            conn = self.connections.pop(key)
+            logger.warning(f"[{key}] Heartbeat timeout — marked offline")
+            # Connection will be closed by handle_client loop
+
+        return dead
+
+    async def _cleanup_loop(self):
+        """Periodic cleanup of dead connections."""
+        while True:
+            try:
+                await asyncio.sleep(self.config.cleanup_interval)
+                dead = self.cleanup_dead_connections()
+                if dead:
+                    logger.info(f"Cleanup: removed {len(dead)} dead connection(s)")
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.exception(f"Cleanup loop error: {e}")
+
+    def get_stats(self) -> dict:
+        """Return server statistics."""
+        return {
+            **self._stats,
+            "active_connections": len(self.connections),
+        }
+
+    async def stop(self):
+        """Stop the TCP server and close all connections."""
+        logger.info("Stopping TCP server...")
+
+        if self._cleanup_task:
+            self._cleanup_task.cancel()
+            try:
+                await self._cleanup_task
+            except asyncio.CancelledError:
+                pass
+
+        # Close all connections
+        for addr, conn in list(self.connections.items()):
+            await conn.close()
+        self.connections.clear()
+
+        if self._server:
+            self._server.close()
+            await self._server.wait_closed()
+
+        logger.info("TCP server stopped")

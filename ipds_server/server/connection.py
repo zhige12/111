@@ -1,0 +1,104 @@
+"""IPDS TCP connection — single client session."""
+
+import asyncio
+import logging
+import time
+from typing import Optional
+
+from protocol.packet import PacketBuffer, parse_packet, build_packet
+from protocol.models import PacketHeader, PacketBody, VerifyData, ParseResult
+
+logger = logging.getLogger(__name__)
+
+
+class Connection:
+    """Represents a single TCP client session."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, config):
+        self.reader = reader
+        self.writer = writer
+        self.remote_addr = writer.get_extra_info("peername")
+        self.connect_time = time.time()
+        self.last_heartbeat = time.time()
+        self.session_id_counter = 0
+        self.physical_addr: Optional[str] = None  # 终端物理地址
+        self.auth_status: bool = False            # 认证状态
+        self.read_buffer = PacketBuffer()
+        self._config = config
+        self._closed = False
+        self.on_send_packet = None  # Optional callback(raw_bytes: bytes)
+
+    async def send_packet(self, data: bytes):
+        """Send raw bytes to the client."""
+        if self._closed:
+            logger.warning(f"[{self.remote_addr}] Attempted to send on closed connection")
+            return
+        try:
+            self.writer.write(data)
+            await self.writer.drain()
+            logger.debug(f"[{self.remote_addr}] Sent {len(data)} bytes")
+            logger.debug(f"[{self.remote_addr}] Sent {len(data)} bytes")
+            # Notify dispatcher for logging
+            if self.on_send_packet:
+                try:
+                    self.on_send_packet(self, data)
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.error(f"[{self.remote_addr}] Send failed: {e}")
+            await self.close()
+
+    async def send_response(self, header: PacketHeader, body: PacketBody, verify_data: Optional[VerifyData] = None):
+        """Build and send a response packet."""
+        header.session_id = self.next_session_id()
+        header.packet_type = 2  # RESPONSE
+        packet = build_packet(header, body, verify_data)
+        await self.send_packet(packet)
+
+    def next_session_id(self) -> int:
+        """Generate an incrementing session ID (1-65535)."""
+        self.session_id_counter = (self.session_id_counter % 65535) + 1
+        return self.session_id_counter
+
+    def is_alive(self) -> bool:
+        """Check if connection is still alive based on heartbeat timeout."""
+        elapsed = time.time() - self.last_heartbeat
+        return elapsed < self._config.heartbeat_timeout
+
+    def mark_heartbeat(self):
+        """Update last heartbeat timestamp."""
+        self.last_heartbeat = time.time()
+
+    async def close(self):
+        """Close the connection gracefully."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.writer.close()
+            await self.writer.wait_closed()
+        except Exception:
+            pass
+        logger.info(
+            f"[{self.physical_addr or self.remote_addr}] Connection closed "
+            f"(alive={time.time() - self.connect_time:.0f}s)"
+        )
+
+    def to_dict(self) -> dict:
+        """Serialize connection info for Web API."""
+        return {
+            "remote_addr": str(self.remote_addr),
+            "physical_addr": self.physical_addr or "未注册",
+            "connect_time": self.connect_time,
+            "last_heartbeat": self.last_heartbeat,
+            "auth_status": self.auth_status,
+            "alive": self.is_alive(),
+            "session_id": self.session_id_counter,
+        }
+
+    def __repr__(self):
+        return (
+            f"Connection(addr={self.remote_addr}, "
+            f"phys={self.physical_addr}, auth={self.auth_status}, "
+            f"alive={self.is_alive()})"
+        )

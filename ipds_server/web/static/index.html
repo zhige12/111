@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>应急广播IPDS调试助手</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0f172a; color: #e2e8f0; overflow-x: hidden; }
+        .container { width: calc(100vw - 32px); max-width: 100vw; margin: 0 auto; padding: 10px 12px; overflow-x: hidden; }
+        h1 { text-align: left; padding: 8px 0; color: #38bdf8; font-size: 1.4em; }
+
+        /* Top config bar */
+        .config-bar { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
+        .cfg-item { background: #1e293b; padding: 6px 12px; border-radius: 6px; border: 1px solid #334155; font-size: 0.8em; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+        .cfg-key { color: #64748b; }
+        .cfg-val { color: #38bdf8; font-weight: 600; }
+        .cfg-sep { color: #334155; margin: 0 2px; }
+
+        /* Resizable three-column layout */
+        .three-col { display: flex; gap: 0; align-items: flex-start; padding-right: 4px; }
+        .resize-handle { width: 10px; cursor: col-resize; background: #1e293b; flex-shrink: 0; min-height: 100px; display: flex; align-items: center; justify-content: center; }
+        .resize-handle::after { content: '⋮'; color: #475569; font-size: 14px; }
+        .resize-handle:hover, .resize-handle.active { background: #334155; }
+        .resize-handle:hover::after, .resize-handle.active::after { color: #38bdf8; }
+        .col-scroll { overflow-y: auto; max-height: calc(100vh - 150px); }
+
+        .panel { background: #1e293b; border-radius: 10px; padding: 14px; border: 1px solid #334155; display: flex; flex-direction: column; }
+        .panel h2 { color: #38bdf8; margin-bottom: 10px; font-size: 1em; border-bottom: 1px solid #334155; padding-bottom: 6px; flex-shrink: 0; }
+
+        /* Tables */
+        table { width: 100%; border-collapse: collapse; }
+        th, td { padding: 5px 8px; text-align: left; border-bottom: 1px solid #334155; font-size: 0.82em; }
+        th { color: #94a3b8; font-weight: 500; }
+        .status-online { color: #4ade80; }
+        .status-offline { color: #f87171; }
+        tr.clickable { cursor: pointer; }
+        tr.clickable:hover { background: #334155; }
+        tr.selected { background: #1e3a5f !important; }
+
+        /* Log panel — no scrollbar, full height */
+        /* Log panel — no scrollbar, grows with content */
+        #log-panel { flex: 1; overflow: hidden; font-family: 'Consolas', 'Courier New', monospace; font-size: 0.78em; }
+        .log-entry { padding: 4px; border-bottom: 1px solid #1e293b; cursor: pointer; }
+        .log-entry:hover { background: #334155; }
+        .log-entry.selected { background: #1e3a5f; }
+        .log-time { color: #64748b; }
+        .log-info { color: #4ade80; }
+        .log-warn { color: #fbbf24; }
+        .log-error { color: #f87171; }
+        .log-snd { color: #c084fc; }
+        .log-biz-heartbeat { color: #4ade80; }
+        .log-biz-start { color: #f97316; }
+        .log-biz-stop { color: #f87171; }
+        .log-biz-auth { color: #38bdf8; }
+        .log-biz-ipphone { color: #22d3ee; }
+        .log-entry.out { background: rgba(192,132,252,0.06); border-left: 3px solid #c084fc; }
+        .log-entry.biz-heartbeat { border-left: 3px solid #4ade80; }
+        .log-entry.biz-start { background: rgba(249,115,22,0.08); border-left: 3px solid #f97316; }
+        .log-entry.biz-stop { background: rgba(248,113,113,0.08); border-left: 3px solid #f87171; }
+        .log-entry.biz-auth { background: rgba(56,189,248,0.08); border-left: 3px solid #38bdf8; }
+        .log-entry.biz-ipphone { background: rgba(34,211,238,0.08); border-left: 3px solid #22d3ee; }
+
+        /* Packet detail */
+        #packet-detail { font-size: 0.82em; line-height: 1.5; }
+        .detail-hex { background: #0f172a; padding: 8px; border-radius: 6px; font-family: monospace; font-size: 0.78em; color: #7dd3fc; word-break: break-all; margin-top: 4px; }
+        .detail-empty { color: #64748b; text-align: center; padding: 30px; }
+
+        /* Forms */
+        .form-group { margin-bottom: 8px; }
+        .form-group label { display: block; color: #94a3b8; margin-bottom: 2px; font-size: 0.75em; }
+        .form-group input, .form-group select { width: 100%; padding: 5px 8px; background: #0f172a; border: 1px solid #334155; border-radius: 5px; color: #e2e8f0; font-size: 0.82em; }
+        .form-group input:focus, .form-group select:focus { outline: none; border-color: #38bdf8; }
+        .btn { padding: 6px 14px; border: none; border-radius: 5px; cursor: pointer; font-size: 0.82em; font-weight: 500; }
+        .btn-primary { background: #38bdf8; color: #0f172a; }
+        .btn-primary:hover { background: #7dd3fc; }
+        .btn-danger { background: #f87171; color: #0f172a; }
+        .btn-danger:hover { background: #fca5a5; }
+        .btn-group { display: flex; gap: 6px; margin-top: 8px; }
+
+        /* Toast */
+        #toast { position: fixed; top: 12px; right: 12px; padding: 8px 16px; border-radius: 6px; background: #4ade80; color: #0f172a; font-weight: 500; opacity: 0; transition: opacity 0.3s; pointer-events: none; z-index: 999; }
+        #toast.show { opacity: 1; }
+        #toast.error { background: #f87171; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>📡 应急广播IPDS调试助手</h1>
+
+        <!-- Config bar -->
+        <div class="config-bar">
+            <div class="cfg-item"><span class="cfg-key">TCP监听</span><span class="cfg-val" id="cfg-tcp">0.0.0.0:53610</span></div>
+            <div class="cfg-item"><span class="cfg-key">Web端口</span><span class="cfg-val" id="cfg-web">8080</span></div>
+            <div class="cfg-item"><span class="cfg-key">协议规范</span>
+                <select id="cfg-template" style="background:#0f172a;border:1px solid #334155;border-radius:3px;color:#e2e8f0;font-size:0.85em;padding:1px 4px;">
+                    <option selected>广西标准</option>
+                </select>
+            </div>
+            <div class="cfg-item"><span class="cfg-key">协议版本</span><span class="cfg-val">V1.2</span></div>
+            <div class="cfg-item"><span class="cfg-key">认证</span><span class="cfg-val" id="cfg-auth">admin/****</span></div>
+            <div class="cfg-item"><span class="cfg-key">在线终端</span><span class="cfg-val" id="stat-conn">0</span></div>
+            <div class="cfg-item"><span class="cfg-key">接收</span><span class="cfg-val" id="stat-recv">0</span></div>
+            <div class="cfg-item"><span class="cfg-key">发送</span><span class="cfg-val" id="stat-sent">0</span></div>
+            <div class="cfg-item"><span class="cfg-key">错误</span><span class="cfg-val" id="stat-err">0</span></div>
+        </div>
+
+        <!-- Three columns: control+terminals | handle | logs | handle | packet detail -->
+        <div class="three-col" id="main-cols">
+            <!-- Column 1: control + terminals -->
+            <div id="col1" class="col-scroll" style="display:flex;flex-direction:column;gap:12px;width:22%;min-width:220px;">
+                <div class="panel">
+                    <h2>📻 播发控制</h2>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+                        <div class="form-group">
+                            <label>目标终端</label>
+                            <select id="target-addr"><option value="">全部终端</option></select>
+                        </div>
+                        <div class="form-group">
+                            <label>消息编码</label>
+                            <input type="text" id="ebm-id" placeholder="EBM ID">
+                        </div>
+                        <div class="form-group">
+                            <label>事件级别</label>
+                            <select id="event-level">
+                                <option value="1">一级（特别重大）</option>
+                                <option value="2">二级（重大）</option>
+                                <option value="3">三级（较大）</option>
+                                <option value="4">四级（一般）</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label>音量</label>
+                            <input type="number" id="volume" value="50" min="0" max="100">
+                        </div>
+                    </div>
+                    <div class="form-group" style="margin-top:4px;">
+                        <label>流地址</label>
+                        <input type="text" id="stream-url" placeholder="rtp:// 或 udp://">
+                    </div>
+                    <div class="btn-group">
+                        <button class="btn btn-primary" onclick="sendStart()">▶ 开播</button>
+                        <button class="btn btn-danger" onclick="sendStop()">⏹ 停播</button>
+                    </div>
+                </div>
+                <div class="panel" style="flex:1;">
+                    <h2>🔗 在线终端</h2>
+                    <table>
+                        <thead><tr><th>逻辑地址</th><th>状态</th><th>认证</th><th>最后心跳</th></tr></thead>
+                        <tbody id="conn-list"><tr><td colspan="4" style="text-align:center;color:#64748b;">加载中...</td></tr></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="resize-handle" id="handle1"></div>
+
+            <!-- Column 2: logs -->
+            <div id="col2" style="flex:1;min-width:300px;overflow:visible;">
+                <div class="panel">
+                    <h2 style="display:flex;align-items:center;gap:8px;">📋 实时日志
+                        <span id="log-filter-hint" style="font-size:0.7em;color:#64748b;font-weight:normal;"></span>
+                        <select id="log-limit" style="margin-left:auto;background:#0f172a;border:1px solid #334155;border-radius:3px;color:#e2e8f0;font-size:0.8em;padding:2px 6px;">
+                            <option value="30" selected>30条</option>
+                            <option value="50">50条</option>
+                            <option value="100">100条</option>
+                            <option value="200">200条</option>
+                        </select>
+                    </h2>
+                    <div id="log-panel"></div>
+                </div>
+            </div>
+
+            <div class="resize-handle" id="handle2"></div>
+
+            <!-- Column 3: packet detail -->
+            <div id="col3" style="width:33%;min-width:280px;">
+                <div class="panel">
+                    <h2>📦 数据包详情</h2>
+                    <div id="packet-detail">
+                        <div class="detail-empty">← 点击日志条目查看分析</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast"></div>
+
+    <script>
+        const API = '';
+        let selectedAddr = '';
+        let selectedLogIdx = -1;
+        let allLogs = [];
+        let allPackets = [];
+
+        async function fetchJSON(url) { const r = await fetch(API + url); return r.json(); }
+        async function postJSON(url, d) { const r = await fetch(API + url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(d) }); return r.json(); }
+        function showToast(msg, err) { const t = document.getElementById('toast'); t.textContent = msg; t.className = 'show' + (err ? ' error' : ''); setTimeout(() => t.className = '', 3000); }
+        function escapeHtml(s) { return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+        // ── Connections ─────────────────────────────────────
+        async function refreshConnections() {
+            try {
+                const conns = await fetchJSON('/api/connections');
+                const tbody = document.getElementById('conn-list');
+                const select = document.getElementById('target-addr');
+                if (!conns.length) {
+                    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#64748b;">暂无在线终端</td></tr>';
+                    select.innerHTML = '<option value="">全部终端</option>';
+                    return;
+                }
+                tbody.innerHTML = conns.map(c => {
+                    const alive = c.alive ? '<span class="status-online">在线</span>' : '<span class="status-offline">离线</span>';
+                    const auth = c.auth_status ? '✅' : '❌';
+                    const hb = c.last_heartbeat ? new Date(c.last_heartbeat * 1000).toLocaleTimeString() : '-';
+                    const addr = c.physical_addr || c.remote_addr;
+                    const sel = addr === selectedAddr ? ' class="clickable selected"' : ' class="clickable"';
+                    return `<tr${sel} onclick="selectAddr('${escapeHtml(addr)}')"><td>${escapeHtml(addr)}</td><td>${alive}</td><td>${auth}</td><td>${hb}</td></tr>`;
+                }).join('');
+                select.innerHTML = '<option value="">全部终端</option>' +
+                    conns.filter(c => c.alive).map(c => {
+                        const a = c.physical_addr || c.remote_addr;
+                        return `<option value="${escapeHtml(a)}">${escapeHtml(a)}</option>`;
+                    }).join('');
+            } catch(e) { console.error(e); }
+        }
+
+        function selectAddr(addr) {
+            selectedAddr = selectedAddr === addr ? '' : addr;
+            selectedLogIdx = -1;
+            renderLogs();
+            document.getElementById('packet-detail').innerHTML = '<div class="detail-empty">↑ 点击上方日志条目查看数据包逐字节分析</div>';
+            document.getElementById('log-filter-hint').textContent = selectedAddr ? '(已筛选: ' + selectedAddr + ')' : '';
+            refreshConnections();
+        }
+
+        // ── Stats ───────────────────────────────────────────
+        async function refreshStats() {
+            try {
+                const s = await fetchJSON('/api/stats');
+                document.getElementById('stat-conn').textContent = s.active_connections || 0;
+                document.getElementById('stat-recv').textContent = s.total_packets_received || 0;
+                document.getElementById('stat-sent').textContent = s.total_packets_sent || 0;
+                document.getElementById('stat-err').textContent = s.total_errors || 0;
+            } catch(e) { console.error(e); }
+        }
+
+        // ── Logs + Packets (fetch together) ──────────────────
+        async function fetchData() {
+            try {
+                const [logs, packets] = await Promise.all([
+                    fetchJSON('/api/logs?limit=200'),
+                    fetchJSON('/api/packets?limit=100')
+                ]);
+                allLogs = logs;
+                allPackets = packets;
+                renderLogs();
+            } catch(e) { console.error(e); }
+        }
+
+        function getFilteredLogs() {
+            return selectedAddr ? allLogs.filter(l => (l.addr || '').includes(selectedAddr)) : allLogs;
+        }
+
+        function renderLogs() {
+            const panel = document.getElementById('log-panel');
+            let logs = getFilteredLogs();
+            const limit = parseInt(document.getElementById('log-limit').value) || 100;
+            // Take last N entries, then reverse (newest first)
+            logs = logs.slice(-limit).reverse();
+            if (!logs.length) {
+                panel.innerHTML = '<div class="log-entry" style="color:#64748b;padding:20px;text-align:center;">暂无日志</div>';
+                return;
+            }
+            // Re-index: the reversed array, index 0 = newest
+            panel.innerHTML = logs.map((l, i) => {
+                const time = new Date(l.time * 1000).toLocaleTimeString();
+                const isOut = l.type === 'SND';
+                const tc = l.type === 'REQ' ? 'log-info' : l.type === 'RSP' ? 'log-warn' : isOut ? 'log-snd' : 'log-info';
+                // Determine biz class for color-coding
+                const biz = (l.biz || '').toLowerCase();
+                let bizClass = '';
+                let bizColor = 'log-biz-heartbeat';
+                if (biz.includes('0x10') || biz.includes('heartbeat')) { bizColor = 'log-biz-heartbeat'; bizClass = 'biz-heartbeat'; }
+                else if (biz.includes('0x01') || biz.includes('start')) { bizColor = 'log-biz-start'; bizClass = 'biz-start'; }
+                else if (biz.includes('0x02') || biz.includes('stop')) { bizColor = 'log-biz-stop'; bizClass = 'biz-stop'; }
+                else if (biz.includes('0x30') || biz.includes('auth')) { bizColor = 'log-biz-auth'; bizClass = 'biz-auth'; }
+                else if (biz.includes('ip_phone') || biz.includes('ip') || biz.includes('0x49')) { bizColor = 'log-biz-ipphone'; bizClass = 'biz-ipphone'; }
+                const dirClass = isOut ? ' out' : '';
+                // Find original index in filtered logs for selection matching
+                const sel = (selectedLogIdx >= 0 && (getFilteredLogs().length - 1 - selectedLogIdx) === i) ? ' selected' : '';
+                return `<div class="log-entry${dirClass} ${bizClass}${sel}" onclick="selectLog(${getFilteredLogs().length - 1 - i})">` +
+                    `<span class="log-time">[${time}]</span> ` +
+                    `<span class="${bizColor}">[${l.type}]</span> ` +
+                    `${escapeHtml(l.addr || '?')} <span class="${bizColor}">${escapeHtml(l.biz || '')}</span> ${escapeHtml(l.detail || '')}</div>`;
+            }).join('');
+        }
+
+        // ── Click log → show packet detail ───────────────────
+        function selectLog(idx) {
+            selectedLogIdx = idx;
+            renderLogs();
+
+            const logs = getFilteredLogs();
+            const log = logs[idx];
+            if (!log) return;
+
+            // Find matching packet by time proximity + address
+            let best = null;
+            let bestDist = Infinity;
+            for (const p of allPackets) {
+                const pa = p.addr || p.source || '';
+                const la = log.addr || '';
+                if (pa === la || la.includes(pa) || pa.includes(la)) {
+                    const dist = Math.abs(p.time - log.time);
+                    if (dist < bestDist) { bestDist = dist; best = p; }
+                }
+            }
+            // Fallback: closest by time regardless of addr
+            if (!best) {
+                for (const p of allPackets) {
+                    const dist = Math.abs(p.time - log.time);
+                    if (dist < bestDist) { bestDist = dist; best = p; }
+                }
+            }
+
+            if (best && best.full_hex) {
+                showPacketDetail(best);
+            } else {
+                showLogDetail(log);
+            }
+        }
+
+        function showLogDetail(log) {
+            const d = document.getElementById('packet-detail');
+            d.innerHTML = `
+                <div style="color:#94a3b8;font-size:0.85em;padding:8px;">
+                    <b>日志详情</b><br>
+                    时间: ${new Date(log.time * 1000).toLocaleString()}<br>
+                    类型: ${log.type}<br>
+                    地址: ${escapeHtml(log.addr || '-')}<br>
+                    业务: ${escapeHtml(log.biz || '-')}<br>
+                    详情: ${escapeHtml(log.detail || '-')}
+                </div>`;
+        }
+
+        // ── Packet detail table ─────────────────────────────
+        function showPacketDetail(p) {
+            const hex = p.full_hex || '';
+            if (!hex) { showLogDetail(p); return; }
+            const bytes = hexToBytes(hex);
+            const rows = [];
+            let off = 0;
+
+            // Header (12B)
+            if (bytes.length >= 2) {
+                const ok = bytes[0]===0xFE && bytes[1]===0xFD;
+                rows.push({o:0,l:2,n:'包头标记',v:'0x'+fH(bytes,0,2),d:ok?'✅ 0xFEFD':'❌ 应为0xFEFD'});
+            }
+            if (bytes.length >= 4) rows.push({o:2,l:2,n:'协议版本',v:'0x'+fH(bytes,2,2),d:bytes[2]===2&&bytes[3]===0?'V2.0':'0x'+fH(bytes,2,2)});
+            if (bytes.length >= 8) {
+                const sid=((bytes[4]<<24)|(bytes[5]<<16)|(bytes[6]<<8)|bytes[7])>>>0;
+                rows.push({o:4,l:4,n:'会话标识',v:'0x'+sid.toString(16).toUpperCase(),d:'递增编号'});
+            }
+            if (bytes.length >= 9) rows.push({o:8,l:1,n:'数据包类型',v:bytes[8].toString(),d:bytes[8]===1?'请求包':bytes[8]===2?'应答包':'未知'});
+            if (bytes.length >= 10) rows.push({o:9,l:1,n:'签名标识',v:bytes[9].toString(),d:bytes[9]===0?'不签名':'含签名'});
+            if (bytes.length >= 12) {
+                const pl=(bytes[10]<<8)|bytes[11];
+                rows.push({o:10,l:2,n:'数据包长度',v:pl.toString(),d:pl+'B'+(pl!==bytes.length?' (实际'+bytes.length+'B)':'')});
+            }
+            off = 12;
+
+            // Body
+            if (bytes.length>=off+9) { rows.push({o:off,l:9,n:'数据源对象编码',v:dBCD(bytes,off,9),d:'逻辑地址'}); off+=9; }
+            if (bytes.length>=off+2) {
+                const tc=(bytes[off]<<8)|bytes[off+1];
+                rows.push({o:off,l:2,n:'目标对象数量',v:tc.toString(),d:tc+'个'}); off+=2;
+                for(let i=0;i<tc&&bytes.length>=off+9;i++){rows.push({o:off,l:9,n:'目标对象['+i+']',v:dBCD(bytes,off,9),d:'BCD 18位'}); off+=9;}
+            }
+            if (bytes.length>=off+1) {
+                const biz=bytes[off];
+                const bm={1:'开始播发',2:'停止播发',0x10:'终端心跳',0x11:'终端状态查询',0x12:'终端参数设置',0x13:'终端故障与恢复',0x15:'终端上报播发结果',0x17:'证书授权',0x20:'播发记录查询',0x30:'身份认证'};
+                rows.push({o:off,l:1,n:'业务数据类型',v:'0x'+biz.toString(16).padStart(2,'0').toUpperCase(),d:bm[biz]||'未知'}); off+=1;
+            }
+            if (bytes.length>=off+2) { const dl=(bytes[off]<<8)|bytes[off+1]; rows.push({o:off,l:2,n:'业务数据长度',v:dl.toString(),d:dl+'B'}); off+=2; }
+
+            // Business data
+            const biz = bytes.length>=22 ? bytes[21] : 0;
+            if (biz===0x10 && bytes.length>off) {
+                const ws=bytes[off]; const wm={1:'空闲',2:'工作中',3:'故障'};
+                rows.push({o:off,l:1,n:'工作状态',v:ws.toString(),d:wm[ws]||'未知'}); off+=1;
+                if(bytes.length>off){rows.push({o:off,l:1,n:'首次注册',v:bytes[off].toString(),d:bytes[off]?'是':'否'}); off+=1;}
+                if(bytes.length>off){
+                    const pal=bytes[off]; rows.push({o:off,l:1,n:'物理地址长度',v:pal.toString(),d:pal+'B'}); off+=1;
+                    if(bytes.length>=off+pal&&pal>0){rows.push({o:off,l:pal,n:'物理地址',v:dBCD(bytes,off,pal),d:'BCD '+(pal*2)+'位'}); off+=pal;}
+                }
+                if(bytes.length>off){
+                    if(bytes.length>off){rows.push({o:off,l:1,n:'扩展类型',v:bytes[off].toString(),d:''}); off+=1;}
+                    if(bytes.length>off){const el=bytes[off];rows.push({o:off,l:1,n:'扩展长度',v:el.toString(),d:el+'B'});off+=1;
+                        if(bytes.length>=off+el&&el>0){rows.push({o:off,l:el,n:'扩展数据',v:fH(bytes,off,el),d:el+'B'}); off+=el;}
+                    }
+                }
+            } else if (bytes.length>off) {
+                // Non-heartbeat business data — summary row in table, detail below
+                const rem=bytes.length-off;
+                rows.push({o:off,l:rem,n:'业务数据内容',v:rem+'B',d:'见下表',hex:'......'});
+            }
+
+            // Render main table
+            let h='<table style="width:100%;table-layout:fixed;font-size:0.82em;"><thead><tr>'+
+                '<th style="width:48px;">偏移</th><th style="width:36px;">长</th>'+
+                '<th style="width:18%;">字段</th><th style="width:18%;">值</th><th style="width:18%;">说明</th><th>Hex</th></tr></thead><tbody>';
+            for(const r of rows){
+                const hexCell = r.hex !== undefined ? r.hex : fH(bytes,r.o,r.l);
+                h+='<tr><td style="color:#64748b;text-align:center;">'+r.o+'</td>'+
+                    '<td style="color:#64748b;text-align:center;">'+r.l+'</td>'+
+                    '<td style="color:#94a3b8;">'+r.n+'</td>'+
+                    '<td style="color:#fbbf24;font-weight:500;word-break:break-all;">'+escapeHtml(r.v)+'</td>'+
+                    '<td style="word-break:break-all;">'+escapeHtml(r.d)+'</td>'+
+                    '<td style="font-family:monospace;color:#7dd3fc;word-break:break-all;font-size:0.85em;">'+hexCell+'</td></tr>';
+            }
+            h+='</tbody></table>';
+
+            // Business data hex dump (for non-heartbeat)
+            if (biz !== 0x10 && bytes.length > off) {
+                h+='<div style="margin-top:10px;"><span style="color:#94a3b8;font-size:0.78em;">业务数据内容:</span><div class="detail-hex">'+fmtDump(bytes.slice(off))+'</div></div>';
+            }
+
+            // Verification data (if sign_flag == 1 or data remains after body)
+            // Per spec: 签名信息长度(2B) + 签名时间(4B) + 证书编号(6B BCD) + 签名(nB) + CRC32(4B)
+            // We try to detect: if packet_length > actual body end, remaining bytes are verify data
+            const pktLen = bytes.length >= 12 ? (bytes[10]<<8)|bytes[11] : 0;
+            // Find where verify data might start
+            let verifyOff = off;
+            // For heartbeat we already advanced off past all fields
+            // For non-heartbeat, off is at start of business data, so advance by data_length
+            if (biz !== 0x10 && bytes.length >= 22) {
+                const dl = (bytes[22]<<8)|bytes[23]; // data_length at body offset
+                verifyOff = off + dl;
+            }
+            if (verifyOff < bytes.length && bytes.length >= verifyOff + 6) {
+                const vRows = [];
+                let vOff = verifyOff;
+                const sigInfoLen = (bytes[vOff]<<8)|bytes[vOff+1];
+                vRows.push({o:vOff,l:2,n:'签名信息长度',v:sigInfoLen.toString(),d:sigInfoLen+'B'});
+                vOff += 2;
+                if (bytes.length >= vOff+4) {
+                    const sigTime = ((bytes[vOff]<<24)|(bytes[vOff+1]<<16)|(bytes[vOff+2]<<8)|bytes[vOff+3])>>>0;
+                    const sigDate = new Date(sigTime * 1000).toISOString().replace('T',' ').substring(0,19);
+                    vRows.push({o:vOff,l:4,n:'签名时间(UTC)',v:sigTime.toString(),d:sigDate});
+                    vOff += 4;
+                }
+                if (bytes.length >= vOff+6) {
+                    vRows.push({o:vOff,l:6,n:'签名证书编号',v:dBCD(bytes,vOff,6),d:'BCD 12位'});
+                    vOff += 6;
+                }
+                const sigDataLen = sigInfoLen - 10; // sigInfoLen - (2+4+6) - 4(CRC)
+                if (sigDataLen > 0 && bytes.length >= vOff + sigDataLen) {
+                    vRows.push({o:vOff,l:sigDataLen,n:'数字签名',v:sigDataLen+'B',d:'见下方hex'});
+                    vOff += sigDataLen;
+                }
+                if (bytes.length >= vOff+4) {
+                    const crc = ((bytes[vOff]<<24)|(bytes[vOff+1]<<16)|(bytes[vOff+2]<<8)|bytes[vOff+3])>>>0;
+                    vRows.push({o:vOff,l:4,n:'CRC32',v:'0x'+crc.toString(16).toUpperCase().padStart(8,'0'),d:'校验值'});
+                    vOff += 4;
+                }
+
+                if (vRows.length > 0) {
+                    h+='<div style="margin-top:10px;"><span style="color:#94a3b8;font-size:0.78em;">验证数据:</span></div>';
+                    h+='<table style="width:100%;table-layout:fixed;font-size:0.82em;margin-top:4px;"><thead><tr>'+
+                        '<th style="width:48px;">偏移</th><th style="width:36px;">长</th>'+
+                        '<th style="width:18%;">字段</th><th style="width:18%;">值</th><th style="width:18%;">说明</th><th>Hex</th></tr></thead><tbody>';
+                    for(const r of vRows){
+                        h+='<tr><td style="color:#64748b;text-align:center;">'+r.o+'</td>'+
+                            '<td style="color:#64748b;text-align:center;">'+r.l+'</td>'+
+                            '<td style="color:#94a3b8;">'+r.n+'</td>'+
+                            '<td style="color:#fbbf24;font-weight:500;word-break:break-all;">'+escapeHtml(r.v)+'</td>'+
+                            '<td style="word-break:break-all;">'+escapeHtml(r.d)+'</td>'+
+                            '<td style="font-family:monospace;color:#7dd3fc;word-break:break-all;font-size:0.85em;">'+fH(bytes,r.o,r.l)+'</td></tr>';
+                    }
+                    h+='</tbody></table>';
+                }
+            }
+
+            // Full packet hex dump
+            h+='<div style="margin-top:10px;"><span style="color:#94a3b8;font-size:0.78em;">完整数据包:</span><div class="detail-hex">'+fmtDump(bytes)+'</div></div>';
+            document.getElementById('packet-detail').innerHTML = h;
+        }
+
+        function hexToBytes(hex){const r=[];for(let i=0;i<hex.length;i+=2)r.push(parseInt(hex.substr(i,2),16));return r;}
+        function fH(b,s,l){let h='';for(let i=s;i<s+l&&i<b.length;i++)h+=b[i].toString(16).padStart(2,'0').toUpperCase();return h;}
+        function dBCD(b,s,l){let r='';for(let i=s;i<s+l&&i<b.length;i++)r+=((b[i]>>4)&0xF).toString()+(b[i]&0xF).toString();return r;}
+        function fmtDump(b){
+            let lines=[];
+            for(let i=0;i<b.length;i+=16){
+                const c=b.slice(i,Math.min(i+16,b.length));
+                const hx=Array.from(c).map(x=>x.toString(16).padStart(2,'0').toUpperCase()).join(' ');
+                const asc=Array.from(c).map(x=>x>=32&&x<127?String.fromCharCode(x):'.').join('');
+                lines.push('<span style="color:#64748b;">'+i.toString(16).padStart(4,'0').toUpperCase()+'</span>  '+
+                    hx.padEnd(48)+'  <span style="color:#64748b;">'+escapeHtml(asc)+'</span>');
+            }
+            return lines.join('<br>');
+        }
+
+        // ── Broadcast ───────────────────────────────────────
+        async function sendStart() {
+            const ebmId=document.getElementById('ebm-id').value;
+            const target=document.getElementById('target-addr').value;
+            const data={ebm_id:ebmId,event_level:parseInt(document.getElementById('event-level').value),volume:parseInt(document.getElementById('volume').value),broadcast_type:1,event_type:1};
+            try{
+                const url=target?`/api/broadcast/start/${encodeURIComponent(target)}`:'/api/broadcast/start';
+                const r=await postJSON(url,data);
+                const usedId = r.ebm_id || ebmId;
+                document.getElementById('ebm-id').value = usedId;
+                showToast(`开播已发送 (${r.sent||1} 个终端) EBM: ${usedId}`);
+            }catch(e){showToast('发送失败: '+e.message,true);}
+        }
+        async function sendStop() {
+            let ebmId=document.getElementById('ebm-id').value;
+            const target=document.getElementById('target-addr').value;
+            try{
+                const url=target?`/api/broadcast/stop/${encodeURIComponent(target)}`:'/api/broadcast/stop';
+                const r=await postJSON(url,{ebm_id:ebmId});
+                const usedId = r.ebm_id || ebmId;
+                document.getElementById('ebm-id').value = usedId;
+                showToast(`停播已发送 (${r.sent||1} 个终端) EBM: ${usedId}`);
+            }catch(e){showToast('发送失败: '+e.message,true);}
+        }
+
+        // ── Init ────────────────────────────────────────────
+        refreshConnections();
+        refreshStats();
+        fetchData();
+        setInterval(refreshConnections, 5000);
+        setInterval(refreshStats, 5000);
+        setInterval(fetchData, 2000);
+
+        // ── Log limit dropdown ──────────────────────────────
+        document.getElementById('log-limit').addEventListener('change', () => renderLogs());
+
+        // ── Column resize handles ───────────────────────────
+        function initResize(handleId, leftId, rightId) {
+            const handle = document.getElementById(handleId);
+            const left = document.getElementById(leftId);
+            const right = document.getElementById(rightId);
+            let startX, startLeftW, startRightW;
+
+            handle.addEventListener('mousedown', (e) => {
+                e.preventDefault();
+                startX = e.clientX;
+                startLeftW = left.getBoundingClientRect().width;
+                startRightW = right.getBoundingClientRect().width;
+                handle.classList.add('active');
+                document.body.style.cursor = 'col-resize';
+                document.body.style.userSelect = 'none';
+                document.addEventListener('mousemove', onMove);
+                document.addEventListener('mouseup', onUp);
+            });
+
+            function onMove(e) {
+                const dx = e.clientX - startX;
+                const newLeft = Math.max(200, startLeftW + dx);
+                const newRight = Math.max(250, startRightW - dx);
+                left.style.width = newLeft + 'px';
+                left.style.flex = 'none';
+                right.style.width = newRight + 'px';
+                right.style.flex = 'none';
+            }
+
+            function onUp() {
+                handle.classList.remove('active');
+                document.body.style.cursor = '';
+                document.body.style.userSelect = '';
+                document.removeEventListener('mousemove', onMove);
+                document.removeEventListener('mouseup', onUp);
+            }
+        }
+
+        initResize('handle1', 'col1', 'col2');
+        initResize('handle2', 'col2', 'col3');
+    </script>
+</body>
+</html>

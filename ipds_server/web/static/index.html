@@ -506,7 +506,8 @@
         async function sendStart() {
             const ebmId=document.getElementById('ebm-id').value;
             const target=document.getElementById('target-addr').value;
-            const data={ebm_id:ebmId,event_level:parseInt(document.getElementById('event-level').value),volume:parseInt(document.getElementById('volume').value),broadcast_type:1,event_type:1};
+            const streamUrl=document.getElementById('stream-url').value.trim();
+            const data={ebm_id:ebmId,event_level:parseInt(document.getElementById('event-level').value),volume:parseInt(document.getElementById('volume').value),broadcast_type:5,event_type:"11111",stream_url:streamUrl||null};
             try{
                 const url=target?`/api/broadcast/start/${encodeURIComponent(target)}`:'/api/broadcast/start';
                 const r=await postJSON(url,data);

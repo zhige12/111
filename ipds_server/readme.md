@@ -63,9 +63,9 @@ IPDS_TCP_PORT=9999 IPDS_AUTH_PASSWORD=secret python main.py
 ```json
 {
   "ebm_id": "MSG20260424001",
-  "broadcast_type": 1,
+  "broadcast_type": 5,
   "event_level": 2,
-  "event_type": 1,
+  "event_type": "11111",
   "volume": 80,
   "start_time": "2026-04-24 12:00:00",
   "end_time": "2026-04-24 13:00:00",

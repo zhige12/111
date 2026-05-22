@@ -1,0 +1,14 @@
+# 目录
+.openclaw
+.opencode
+
+# 文件
+*.md
+
+# Python缓存文件
+ipds_server/__pycache__/
+ipds_server/protocol/__pycache__/
+ipds_server/server/__pycache__/
+ipds_server/web/__pycache__/
+__pycache__/
+*.pyc

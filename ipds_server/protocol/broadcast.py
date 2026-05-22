@@ -16,30 +16,32 @@ logger = logging.getLogger(__name__)
 
 # ── Broadcast Start ────────────────────────────────────────────
 # Data layout:
-# [N bytes ebm_id][1B broadcast_type][1B event_level][1B event_type]
+# [15B ebm_id][1B broadcast_type][1B event_level][5B event_type]
 # [1B volume][4B start_time][4B end_time][aux_data...]
 
 def parse_broadcast_start(raw: bytes) -> ParseResult:
     """Parse broadcast start data bytes."""
     try:
-        if len(raw) < 12:
+        # 最小长度: 15(ebm_id) + 1(broadcast_type) + 1(event_level) + 5(event_type)
+        #          + 1(volume) + 4(start_time) + 4(end_time) = 31
+        if len(raw) < 31:
             return ParseResult(success=False, error="Broadcast start data too short", raw_bytes=raw)
 
         offset = 0
 
-        # ebm_id: variable length string (null-terminated or fixed)
-        # In practice, read until we hit the broadcast_type byte
-        # Simplified: assume first 20 bytes are ebm_id (padded)
-        ebm_id_bytes = raw[:20]
-        ebm_id = ebm_id_bytes.decode("gbk", errors="replace").rstrip("\x00").strip()
-        offset = 20
+        # ebm_id: 15 bytes BCD (30 digits)
+        ebm_id_bytes = raw[:15]
+        ebm_id = decode_bcd(ebm_id_bytes, 30)
+        offset = 15
 
-        if offset + 8 > len(raw):
+        if offset + 16 > len(raw):
             return ParseResult(success=False, error="Broadcast start truncated", raw_bytes=raw)
 
         broadcast_type = raw[offset]; offset += 1
         event_level = raw[offset]; offset += 1
-        event_type = raw[offset]; offset += 1
+        # event_type: 5 bytes ASCII (默认 "11111" → 0x31 0x31 0x31 0x31 0x31)
+        event_type = raw[offset:offset + 5].decode("ascii", errors="replace")
+        offset += 5
         volume = raw[offset]; offset += 1
 
         start_time = struct.unpack_from(">I", raw, offset)[0]; offset += 4
@@ -74,14 +76,18 @@ def build_broadcast_start(
     data: BroadcastStartData,
 ) -> bytes:
     """Build a broadcast start request packet."""
-    # Encode ebm_id as bytes
-    ebm_bytes = data.ebm_id.encode("gbk", errors="replace").ljust(20, b"\x00")[:20]
+    # Encode ebm_id as BCD (30 digits → 15 bytes)
+    ebm_bytes = encode_bcd(data.ebm_id.ljust(30, "0")[:30]) or b"\x00" * 15
+
+    # event_type: 5 bytes ASCII, 默认 "11111" → 0x31 0x31 0x31 0x31 0x31
+    event_type_str = str(data.event_type or "11111")
+    event_type_bytes = event_type_str.encode("ascii")[:5].ljust(5, b"0")
 
     body_data = bytearray()
     body_data.extend(ebm_bytes)
     body_data.append(data.broadcast_type & 0xFF)
     body_data.append(data.event_level & 0xFF)
-    body_data.append(data.event_type & 0xFF)
+    body_data.extend(event_type_bytes)
     body_data.append(data.volume & 0xFF)
     body_data.extend(struct.pack(">I", data.start_time))
     body_data.extend(struct.pack(">I", data.end_time))
@@ -111,13 +117,15 @@ def parse_broadcast_stop(raw: bytes) -> ParseResult:
         if len(raw) < 1:
             return ParseResult(success=False, error="Broadcast stop data too short", raw_bytes=raw)
 
-        ebm_id = raw.decode("gbk", errors="replace").rstrip("\x00").strip()
+        # ebm_id: 15 bytes BCD (30 digits)
+        ebm_id = decode_bcd(raw[:15], 30) if len(raw) >= 15 else raw.hex()
         data = BroadcastStopData(ebm_id=ebm_id)
         return ParseResult(success=True, data=data, raw_bytes=raw)
 
     except Exception as e:
         logger.exception("Failed to parse broadcast stop")
         return ParseResult(success=False, error=str(e), raw_bytes=raw)
+
 
 
 def build_broadcast_stop(
@@ -127,7 +135,8 @@ def build_broadcast_stop(
     ebm_id: str,
 ) -> bytes:
     """Build a broadcast stop request packet."""
-    ebm_bytes = ebm_id.encode("gbk", errors="replace")
+    # Encode ebm_id as BCD (30 digits → 15 bytes)
+    ebm_bytes = encode_bcd(ebm_id.ljust(30, "0")[:30]) or b"\x00" * 15
 
     header = PacketHeader(
         session_id=session_id,

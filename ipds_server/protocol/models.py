@@ -19,18 +19,18 @@ class ParseResult:
 class PacketHeader:
     magic: int = 0xFEFD            # 2B 包头标记
     version: int = 0x0200          # 2B 协议版本
-    session_id: int = 0            # 2B 会话ID
+    session_id: int = 0            # 4B 会话ID
     packet_type: int = 1           # 1B 包类型 (1=请求 2=应答)
     sign_flag: int = 0             # 1B 签名标识 (0=无签名 1=有签名)
-    total_length: int = 0          # 4B 包总长度
+    total_length: int = 0          # 2B 包总长度
 
 
 # ── Packet body ────────────────────────────────────────────────
 @dataclass
 class PacketBody:
-    source_code: str = ""                  # 10B 源地址编码 (BCD)
-    target_count: int = 0                  # 1B 目标地址个数
-    target_codes: list[str] = field(default_factory=list)  # N×10B 目标地址编码
+    source_code: str = ""                  # 9B 源地址编码 (BCD)
+    target_count: int = 0                  # 2B 目标地址个数
+    target_codes: list[str] = field(default_factory=list)  # N×9B 目标地址编码
     business_type: int = 0                 # 1B 业务类型
     data_length: int = 0                   # 2B 数据区长度
     data: bytes = b""                      # 数据区
@@ -41,7 +41,7 @@ class PacketBody:
 class VerifyData:
     sig_info_length: int = 0       # 2B 签名信息长度
     sig_time: int = 0              # 4B 签名时间
-    cert_no: str = ""              # 证书编号
+    cert_no: str = ""              # 6B证书编号
     signature: bytes = b"\x00" * 64  # 64B 签名数据
     crc32: int = 0                 # 4B CRC32
 
@@ -61,10 +61,10 @@ class HeartbeatData:
 # ── Broadcast start data ───────────────────────────────────────
 @dataclass
 class BroadcastStartData:
-    ebm_id: str = ""                       # 消息编码
-    broadcast_type: int = 0                # 1B 播发类型
+    ebm_id: str = ""                       # 15B消息编码
+    broadcast_type: int = 5                # 1B 播发类型 (默认5)
     event_level: int = 0                   # 1B 事件级别
-    event_type: int = 0                    # 1B 事件类型
+    event_type: str = "11111"              # 5B 事件类型 (ASCII, 默认"11111"=0x31*5)
     volume: int = 0                        # 1B 音量
     start_time: int = 0                    # 4B 开始时间
     end_time: int = 0                      # 4B 结束时间
@@ -74,7 +74,7 @@ class BroadcastStartData:
 # ── Broadcast stop data ────────────────────────────────────────
 @dataclass
 class BroadcastStopData:
-    ebm_id: str = ""                       # 消息编码
+    ebm_id: str = ""                       # 15B消息编码
 
 
 # ── Auth request data ──────────────────────────────────────────
@@ -98,7 +98,7 @@ class AuthResponseData:
 @dataclass
 class GeneralResponseData:
     result_code: int = 0                   # 1B 结果码
-    result_desc_length: int = 0            # 1B 描述长度
+    result_desc_length: int = 0            # 2B 描述长度
     result_desc: str = ""                  # 结果描述
     timestamp: int = 0                     # 4B 时间戳
 

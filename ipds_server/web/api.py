@@ -1,6 +1,7 @@
 """IPDS Web API — FastAPI endpoints."""
 
 import logging
+import struct
 import time
 from typing import Optional
 
@@ -24,26 +25,93 @@ logger = logging.getLogger(__name__)
 
 class BroadcastStartRequest(BaseModel):
     ebm_id: str = ""
-    broadcast_type: int = 1
+    broadcast_type: int = 5
     event_level: int = 1
-    event_type: int = 1
+    event_type: str = "11111"
     volume: int = 50
     start_time: Optional[str] = None  # "YYYY-MM-DD HH:MM:SS" or null for now
     end_time: Optional[str] = None
-    aux_data: Optional[str] = None  # hex string
+    stream_url: Optional[str] = None  # 流地址 (rtsp:// / http:// 等)
+    aux_data: Optional[str] = None  # hex string (额外辅助数据)
 
 
 class BroadcastStopRequest(BaseModel):
     ebm_id: str = ""
 
 
-def _generate_ebm_id() -> str:
-    """Generate a production EBM ID: YYYYMMDDHHmmssSSS (17 digits) + random 3 digits = 20 chars."""
-    import random
-    t = time.strftime("%Y%m%d%H%M%S")
-    ms = f"{int(time.time() * 1000) % 1000:03d}"
-    rand3 = f"{random.randint(0, 999):03d}"
-    return t + ms + rand3
+def _build_stream_aux_data(stream_url: str) -> bytes:
+    """构造音频流辅助数据块，放入 aux_data_list。
+
+    结构：
+      辅助数据数量(1B) + 辅助数据类型(1B: 2=音频) + 辅助数据长度(2B) + 内容
+    内容：
+      01(传输协议=RTSP) + 02(编码=MPEG1-layerII) + 00 00(PID)
+      + 00*9(预留) + stream_url(ASCII)
+    """
+    url_bytes = stream_url.encode("ascii")
+    # 内容: 协议(1) + 编码(1) + PID(2) + 预留(9) + URL
+    content = bytearray()
+    content.append(0x01)              # 传输协议: RTSP
+    content.append(0x02)              # 音频编码: MPEG1-layerII
+    content.extend(b"\x00\x00")       # 音频PID
+    content.extend(b"\x00" * 9)       # 预留9字节
+    content.extend(url_bytes)         # 流地址
+
+    # 完整辅助数据块: 数量(1) + 类型(1) + 长度(2) + 内容
+    block = bytearray()
+    block.append(0x01)                                # 辅助数据数量 = 1
+    block.append(0x02)                                # 辅助数据类型 = 2 (音频)
+    block.extend(struct.pack(">H", len(content)))     # 辅助数据长度
+    block.extend(content)
+    return bytes(block)
+
+
+# ── EBM ID sequence state ──────────────────────────────────────
+
+_ebm_seq_counter: int = 0          # 当日顺序码
+_ebm_seq_date: str = ""            # 上次生成时的日期 (YYYYMMDD)
+
+
+def _build_source_object_code(target_code: str) -> str:
+    """根据终端目标编码构造源对象编码。
+
+    结构 (18位): 资源类型码(2位, "06") + 资源子类型码(2位, "12")
+                 + 地区编码(13位, 取目标编码前13位) + 扩展码(2位, "01") = 18位
+
+    Args:
+        target_code: 终端逻辑地址 (18位BCD编码, 9字节)
+
+    Returns:
+        18位源对象编码
+    """
+    # 取目标编码的前13位作为地区编码
+    regional = target_code[:13] if len(target_code) >= 13 else target_code.ljust(13, "0")
+    return f"0612{regional}01"
+
+
+def _generate_ebm_id(platform_id: str = "000000000000000001") -> str:
+    """Generate a 30-digit EBM ID (Emergency Broadcast Message ID).
+
+    编码规则 (共30位):
+      应急广播平台ID (18位) + 日期 (8位, YYYYMMDD) + 顺序码 (4位)
+
+    顺序码从 0001 开始，同一日内递增，日期变更时重置。
+    """
+    global _ebm_seq_counter, _ebm_seq_date
+
+    today = time.strftime("%Y%m%d")
+
+    # 日期变更时重置顺序码
+    if today != _ebm_seq_date:
+        _ebm_seq_date = today
+        _ebm_seq_counter = 0
+
+    _ebm_seq_counter += 1
+
+    # 平台ID(18位) + 日期(8位) + 顺序码(4位) = 30位
+    platform = platform_id[:18].ljust(18, "0")
+    seq = f"{_ebm_seq_counter:04d}"
+    return platform + today + seq
 
 
 # ── App factory ────────────────────────────────────────────────
@@ -74,9 +142,16 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
         if not tcp_server.connections:
             raise HTTPException(status_code=400, detail="No active connections")
 
-        ebm_id = req.ebm_id or _generate_ebm_id()
+        ebm_id = req.ebm_id or _generate_ebm_id(config.source_object_code)
         start_ts = str_to_utc(req.start_time) if req.start_time else now_utc()
         end_ts = str_to_utc(req.end_time) if req.end_time else (now_utc() + 3600)
+
+        # 构造 aux_data_list：先放 stream_url 辅助数据，再放额外 hex 辅助数据
+        aux_data_list = []
+        if req.stream_url:
+            aux_data_list.append(_build_stream_aux_data(req.stream_url))
+        if req.aux_data:
+            aux_data_list.append(bytes.fromhex(req.aux_data))
 
         data = BroadcastStartData(
             ebm_id=ebm_id,
@@ -86,15 +161,17 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
             volume=req.volume,
             start_time=start_ts,
             end_time=end_ts,
-            aux_data_list=[bytes.fromhex(req.aux_data)] if req.aux_data else [],
+            aux_data_list=aux_data_list,
         )
 
         results = []
         for key, conn in tcp_server.connections.items():
+            target_code = conn.physical_addr or key
+            source_code = _build_source_object_code(target_code)
             packet = build_broadcast_start(
                 session_id=conn.next_session_id(),
-                source_code=config.source_object_code,
-                target_code=conn.physical_addr or key,
+                source_code=source_code,
+                target_code=target_code,
                 data=data,
             )
             await conn.send_packet(packet)
@@ -109,9 +186,16 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
         if not conn:
             raise HTTPException(status_code=404, detail=f"Connection not found: {physical_addr}")
 
-        ebm_id = req.ebm_id or _generate_ebm_id()
+        ebm_id = req.ebm_id or _generate_ebm_id(config.source_object_code)
         start_ts = str_to_utc(req.start_time) if req.start_time else now_utc()
         end_ts = str_to_utc(req.end_time) if req.end_time else (now_utc() + 3600)
+
+        # 构造 aux_data_list：先放 stream_url 辅助数据，再放额外 hex 辅助数据
+        aux_data_list = []
+        if req.stream_url:
+            aux_data_list.append(_build_stream_aux_data(req.stream_url))
+        if req.aux_data:
+            aux_data_list.append(bytes.fromhex(req.aux_data))
 
         data = BroadcastStartData(
             ebm_id=ebm_id,
@@ -121,12 +205,13 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
             volume=req.volume,
             start_time=start_ts,
             end_time=end_ts,
-            aux_data_list=[bytes.fromhex(req.aux_data)] if req.aux_data else [],
+            aux_data_list=aux_data_list,
         )
 
+        source_code = _build_source_object_code(physical_addr)
         packet = build_broadcast_start(
             session_id=conn.next_session_id(),
-            source_code=config.source_object_code,
+            source_code=source_code,
             target_code=physical_addr,
             data=data,
         )
@@ -139,13 +224,15 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
         if not tcp_server.connections:
             raise HTTPException(status_code=400, detail="No active connections")
 
-        ebm_id = req.ebm_id or _generate_ebm_id()
+        ebm_id = req.ebm_id or _generate_ebm_id(config.source_object_code)
         results = []
         for key, conn in tcp_server.connections.items():
+            target_code = conn.physical_addr or key
+            source_code = _build_source_object_code(target_code)
             packet = build_broadcast_stop(
                 session_id=conn.next_session_id(),
-                source_code=config.source_object_code,
-                target_code=conn.physical_addr or key,
+                source_code=source_code,
+                target_code=target_code,
                 ebm_id=ebm_id,
             )
             await conn.send_packet(packet)
@@ -160,10 +247,11 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
         if not conn:
             raise HTTPException(status_code=404, detail=f"Connection not found: {physical_addr}")
 
-        ebm_id = req.ebm_id or _generate_ebm_id()
+        ebm_id = req.ebm_id or _generate_ebm_id(config.source_object_code)
+        source_code = _build_source_object_code(physical_addr)
         packet = build_broadcast_stop(
             session_id=conn.next_session_id(),
-            source_code=config.source_object_code,
+            source_code=source_code,
             target_code=physical_addr,
             ebm_id=ebm_id,
         )

@@ -103,10 +103,10 @@ HEARTBEAT_OUT_FIELDS: list[PacketField] = [
 ]
 
 BROADCAST_START_IN_FIELDS: list[PacketField] = [
-    PacketField("ebm_id", FieldType.GBK_STRING, length=20, description="消息编码"),
+    PacketField("ebm_id", FieldType.BCD, length=15, description="消息编码(30位BCD)"),
     PacketField("broadcast_type", FieldType.UINT8, description="播发类型"),
     PacketField("event_level", FieldType.UINT8, description="事件级别"),
-    PacketField("event_type", FieldType.UINT8, description="事件类型"),
+    PacketField("event_type", FieldType.GBK_STRING, length=5, description="事件类型(5B ASCII, 默认11111)"),
     PacketField("volume", FieldType.UINT8, description="音量"),
     PacketField("start_time", FieldType.UINT32_BE, description="开始时间"),
     PacketField("end_time", FieldType.UINT32_BE, description="结束时间"),
@@ -121,7 +121,7 @@ BROADCAST_START_OUT_FIELDS: list[PacketField] = [
 ]
 
 BROADCAST_STOP_IN_FIELDS: list[PacketField] = [
-    PacketField("ebm_id", FieldType.GBK_STRING, length=20, description="消息编码"),
+    PacketField("ebm_id", FieldType.BCD, length=15, description="消息编码(30位BCD)"),
 ]
 
 BROADCAST_STOP_OUT_FIELDS: list[PacketField] = [

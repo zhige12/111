@@ -3,9 +3,11 @@
 import logging
 import struct
 
+from gmssl import sm2
+
 from protocol.models import (
     BroadcastStartData, BroadcastStopData, GeneralResponseData,
-    PacketHeader, PacketBody, ParseResult,
+    PacketHeader, PacketBody, ParseResult, VerifyData,
 )
 from protocol.constants import PacketType, BusinessType
 from protocol.packet import build_packet
@@ -13,6 +15,23 @@ from utils.bcd import encode_bcd, decode_bcd
 from utils.time_util import now_utc
 
 logger = logging.getLogger(__name__)
+
+_sm2_instance: sm2.CryptSM2 | None = None
+
+
+def _get_sm2(private_key: str) -> sm2.CryptSM2:
+    global _sm2_instance
+    if _sm2_instance is None:
+        _sm2_instance = sm2.CryptSM2(private_key=private_key, public_key="")
+    return _sm2_instance
+
+
+def _make_sign_func(private_key: str):
+    def sign(data: bytes) -> bytes:
+        sm2_crypt = _get_sm2(private_key)
+        sig_hex = sm2_crypt.sign_with_sm3(data)
+        return bytes.fromhex(sig_hex)
+    return sign
 
 # ── Broadcast Start ────────────────────────────────────────────
 # Data layout:
@@ -74,12 +93,11 @@ def build_broadcast_start(
     source_code: str,
     target_code: str,
     data: BroadcastStartData,
+    sign_flag: int = 0,
+    sm2_private_key: str = "",
 ) -> bytes:
-    """Build a broadcast start request packet."""
-    # Encode ebm_id as BCD (30 digits → 15 bytes)
     ebm_bytes = encode_bcd(data.ebm_id.ljust(30, "0")[:30]) or b"\x00" * 15
 
-    # event_type: 5 bytes ASCII, 默认 "11111" → 0x31 0x31 0x31 0x31 0x31
     event_type_str = str(data.event_type or "11111")
     event_type_bytes = event_type_str.encode("ascii")[:5].ljust(5, b"0")
 
@@ -97,6 +115,7 @@ def build_broadcast_start(
     header = PacketHeader(
         session_id=session_id,
         packet_type=PacketType.REQUEST,
+        sign_flag=sign_flag,
     )
     body = PacketBody(
         source_code=source_code,
@@ -106,7 +125,21 @@ def build_broadcast_start(
         data_length=len(body_data),
         data=bytes(body_data),
     )
-    return build_packet(header, body)
+
+    verify_data = None
+    sign_func = None
+    if sign_flag == 1:
+        verify_data = VerifyData(
+            sig_info_length=0,
+            sig_time=now_utc(),
+            cert_no="000000000000",
+            signature=b"\x00" * 64,
+            crc32=0,
+        )
+        if sm2_private_key:
+            sign_func = _make_sign_func(sm2_private_key)
+
+    return build_packet(header, body, verify_data, sign_func)
 
 
 # ── Broadcast Stop ─────────────────────────────────────────────
@@ -133,14 +166,15 @@ def build_broadcast_stop(
     source_code: str,
     target_code: str,
     ebm_id: str,
+    sign_flag: int = 0,
+    sm2_private_key: str = "",
 ) -> bytes:
-    """Build a broadcast stop request packet."""
-    # Encode ebm_id as BCD (30 digits → 15 bytes)
     ebm_bytes = encode_bcd(ebm_id.ljust(30, "0")[:30]) or b"\x00" * 15
 
     header = PacketHeader(
         session_id=session_id,
         packet_type=PacketType.REQUEST,
+        sign_flag=sign_flag,
     )
     body = PacketBody(
         source_code=source_code,
@@ -150,7 +184,21 @@ def build_broadcast_stop(
         data_length=len(ebm_bytes),
         data=ebm_bytes,
     )
-    return build_packet(header, body)
+
+    verify_data = None
+    sign_func = None
+    if sign_flag == 1:
+        verify_data = VerifyData(
+            sig_info_length=0,
+            sig_time=now_utc(),
+            cert_no="000000000000",
+            signature=b"\x00" * 64,
+            crc32=0,
+        )
+        if sm2_private_key:
+            sign_func = _make_sign_func(sm2_private_key)
+
+    return build_packet(header, body, verify_data, sign_func)
 
 
 # ── General Response ───────────────────────────────────────────

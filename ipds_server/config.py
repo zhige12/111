@@ -27,6 +27,9 @@ class ServerConfig:
     # Platform resource encoding (18-digit BCD, 9 bytes)
     source_object_code: str = "000000000000000001"
 
+    # SM2 private key (hex, 32 bytes = 64 hex chars)
+    sm2_private_key: str = "3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8"
+
     # Cleanup interval
     cleanup_interval: int = 30  # seconds
 
@@ -43,5 +46,6 @@ def load_config() -> ServerConfig:
         heartbeat_timeout=int(os.getenv("IPDS_HEARTBEAT_TIMEOUT", "60")),
         heartbeat_interval=int(os.getenv("IPDS_HEARTBEAT_INTERVAL", "30")),
         source_object_code=os.getenv("IPDS_SOURCE_CODE", "000000000000000001"),
+        sm2_private_key=os.getenv("IPDS_SM2_PRIVATE_KEY", "3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8"),
         cleanup_interval=int(os.getenv("IPDS_CLEANUP_INTERVAL", "30")),
     )

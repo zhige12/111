@@ -33,10 +33,12 @@ class BroadcastStartRequest(BaseModel):
     end_time: Optional[str] = None
     stream_url: Optional[str] = None  # 流地址 (rtsp:// / http:// 等)
     aux_data: Optional[str] = None  # hex string (额外辅助数据)
+    sign_flag: int = 0               # 0=不签名, 1=签名
 
 
 class BroadcastStopRequest(BaseModel):
     ebm_id: str = ""
+    sign_flag: int = 0
 
 
 def _build_stream_aux_data(stream_url: str) -> bytes:
@@ -173,6 +175,8 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
                 source_code=source_code,
                 target_code=target_code,
                 data=data,
+                sign_flag=req.sign_flag,
+                sm2_private_key=config.sm2_private_key,
             )
             await conn.send_packet(packet)
             results.append({"addr": key, "status": "sent"})
@@ -181,7 +185,6 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
 
     @app.post("/api/broadcast/start/{physical_addr}")
     async def broadcast_start_to(physical_addr: str, req: BroadcastStartRequest):
-        """Send broadcast start to a specific terminal."""
         conn = tcp_server.get_connection(physical_addr)
         if not conn:
             raise HTTPException(status_code=404, detail=f"Connection not found: {physical_addr}")
@@ -190,7 +193,6 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
         start_ts = str_to_utc(req.start_time) if req.start_time else now_utc()
         end_ts = str_to_utc(req.end_time) if req.end_time else (now_utc() + 3600)
 
-        # 构造 aux_data_list：先放 stream_url 辅助数据，再放额外 hex 辅助数据
         aux_data_list = []
         if req.stream_url:
             aux_data_list.append(_build_stream_aux_data(req.stream_url))
@@ -214,6 +216,8 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
             source_code=source_code,
             target_code=physical_addr,
             data=data,
+            sign_flag=req.sign_flag,
+            sm2_private_key=config.sm2_private_key,
         )
         await conn.send_packet(packet)
         return {"status": "sent", "addr": physical_addr, "ebm_id": ebm_id}
@@ -234,6 +238,8 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
                 source_code=source_code,
                 target_code=target_code,
                 ebm_id=ebm_id,
+                sign_flag=req.sign_flag,
+                sm2_private_key=config.sm2_private_key,
             )
             await conn.send_packet(packet)
             results.append({"addr": key, "status": "sent", "ebm_id": ebm_id})
@@ -242,7 +248,6 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
 
     @app.post("/api/broadcast/stop/{physical_addr}")
     async def broadcast_stop_to(physical_addr: str, req: BroadcastStopRequest):
-        """Send broadcast stop to a specific terminal."""
         conn = tcp_server.get_connection(physical_addr)
         if not conn:
             raise HTTPException(status_code=404, detail=f"Connection not found: {physical_addr}")
@@ -254,6 +259,8 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
             source_code=source_code,
             target_code=physical_addr,
             ebm_id=ebm_id,
+            sign_flag=req.sign_flag,
+            sm2_private_key=config.sm2_private_key,
         )
         await conn.send_packet(packet)
         return {"status": "sent", "addr": physical_addr, "ebm_id": ebm_id}

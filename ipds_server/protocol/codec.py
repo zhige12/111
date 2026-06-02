@@ -10,6 +10,7 @@ from protocol.constants import (
 )
 from protocol.models import PacketHeader, PacketBody, VerifyData, ParseResult
 from utils.crc32 import calc_crc32
+from utils.bcd import encode_bcd
 
 logger = logging.getLogger(__name__)
 
@@ -138,13 +139,9 @@ def pack_verify(vd: VerifyData) -> bytes:
     buf = bytearray()
     buf.extend(struct.pack(">H", vd.sig_info_length))
     buf.extend(struct.pack(">I", vd.sig_time))
-    cert = vd.cert_no.encode("ascii", errors="replace")
-    if len(cert) % 2 != 0:
-        cert += b"\x00"
-    buf.extend(cert)
-    sig = vd.signature[:64].ljust(64, b"\x00")
-    buf.extend(sig)
-    buf.extend(struct.pack(">I", vd.crc32))
+    cert_bytes = encode_bcd(vd.cert_no.ljust(12, "0")[:12]) or b"\x00" * 6
+    buf.extend(cert_bytes)
+    buf.extend(vd.signature)
     return bytes(buf)
 
 

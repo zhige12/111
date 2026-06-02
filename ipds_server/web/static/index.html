@@ -135,8 +135,21 @@
                         </div>
                     </div>
                     <div class="form-group" style="margin-top:4px;">
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                            <input type="checkbox" id="default-stream" style="width:auto;" onchange="toggleDefaultStream()">
+                            使用默认流地址
+                        </label>
+                        <span id="default-stream-hint" style="font-size:0.7em;color:#64748b;display:none;margin-top:2px;">rtsp://219.232.84.34:54172/1234567890</span>
+                    </div>
+                    <div class="form-group">
                         <label>流地址</label>
                         <input type="text" id="stream-url" placeholder="rtp:// 或 udp://">
+                    </div>
+                    <div class="form-group" style="margin-top:4px;">
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                            <input type="checkbox" id="sign-flag" style="width:auto;">
+                            数字签名
+                        </label>
                     </div>
                     <div class="btn-group">
                         <button class="btn btn-primary" onclick="sendStart()">▶ 开播</button>
@@ -503,11 +516,28 @@
         }
 
         // ── Broadcast ───────────────────────────────────────
+        const DEFAULT_STREAM_URL = 'rtsp://219.232.84.34:54172/1234567890';
+
+        function toggleDefaultStream() {
+            const chk = document.getElementById('default-stream');
+            const input = document.getElementById('stream-url');
+            const hint = document.getElementById('default-stream-hint');
+            if (chk.checked) {
+                input.value = DEFAULT_STREAM_URL;
+                input.readOnly = true;
+                hint.style.display = 'block';
+            } else {
+                input.readOnly = false;
+                hint.style.display = 'none';
+            }
+        }
+
         async function sendStart() {
             const ebmId=document.getElementById('ebm-id').value;
             const target=document.getElementById('target-addr').value;
             const streamUrl=document.getElementById('stream-url').value.trim();
-            const data={ebm_id:ebmId,event_level:parseInt(document.getElementById('event-level').value),volume:parseInt(document.getElementById('volume').value),broadcast_type:5,event_type:"11111",stream_url:streamUrl||null};
+            const signFlag=document.getElementById('sign-flag').checked?1:0;
+            const data={ebm_id:ebmId,event_level:parseInt(document.getElementById('event-level').value),volume:parseInt(document.getElementById('volume').value),broadcast_type:5,event_type:"11111",stream_url:streamUrl||null,sign_flag:signFlag};
             try{
                 const url=target?`/api/broadcast/start/${encodeURIComponent(target)}`:'/api/broadcast/start';
                 const r=await postJSON(url,data);
@@ -519,9 +549,10 @@
         async function sendStop() {
             let ebmId=document.getElementById('ebm-id').value;
             const target=document.getElementById('target-addr').value;
+            const signFlag=document.getElementById('sign-flag').checked?1:0;
             try{
                 const url=target?`/api/broadcast/stop/${encodeURIComponent(target)}`:'/api/broadcast/stop';
-                const r=await postJSON(url,{ebm_id:ebmId});
+                const r=await postJSON(url,{ebm_id:ebmId,sign_flag:signFlag});
                 const usedId = r.ebm_id || ebmId;
                 document.getElementById('ebm-id').value = usedId;
                 showToast(`停播已发送 (${r.sent||1} 个终端) EBM: ${usedId}`);

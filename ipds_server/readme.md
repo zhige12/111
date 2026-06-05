@@ -37,6 +37,13 @@ python main.py
 | `IPDS_HEARTBEAT_INTERVAL` | `30` | 心跳间隔（秒） |
 | `IPDS_SOURCE_CODE` | `PLATFORM000000001` | 平台资源编码 |
 | `IPDS_CLEANUP_INTERVAL` | `30` | 死连接清理间隔（秒） |
+| `IPDS_MQTT_HOST` | `127.0.0.1` | MQTT Broker 地址 |
+| `IPDS_MQTT_PORT` | `1883` | MQTT Broker 端口 |
+| `IPDS_MQTT_USERNAME` | `yjgb` | MQTT 用户名 |
+| `IPDS_MQTT_PASSWORD` | `m7VsaytKPTFfGENI` | MQTT 密码 |
+| `IPDS_MQTT_SECRET_KEY` | `bigdata450000000000` | MQTT 消息 MD5 校验密钥 |
+| `IPDS_MQTT_KEEPALIVE` | `60` | MQTT Keepalive（秒） |
+| `IPDS_MQTT_LOG` | `1` | MQTT 消息日志（`1`=开启，`0`=关闭） |
 
 示例：
 ```bash
@@ -105,7 +112,9 @@ ipds_server/
 │   ├── __init__.py
 │   ├── connection.py        # 单连接会话管理
 │   ├── tcp_server.py        # TCP 长连接服务
-│   └── dispatcher.py        # 消息分发器
+│   ├── dispatcher.py        # 消息分发器
+│   ├── mqtt_client.py       # MQTT 客户端（paho-mqtt 封装）
+│   └── mqtt_handler.py      # MQTT 下行消息处理（平台 → 终端）
 │
 ├── web/                     # Web 层
 │   ├── __init__.py
@@ -148,4 +157,30 @@ ipds_server/
 - **FastAPI** — Web 框架
 - **Uvicorn** — ASGI 服务器
 - **asyncio** — 异步 TCP 服务
+- **paho-mqtt** — MQTT 客户端
 - **纯标准库** — 协议编解码（struct、binascii）
+
+## MQTT 集成
+
+服务通过 MQTT 接收平台下发的控制指令，桥接到 TCP 终端连接。
+
+### 订阅主题
+
+- `ebs/plat2dev` — 平台下发指令
+
+### 发布主题
+
+- `ebs/dev2plat/{type}/{businessDataType}/{guid}` — 终端状态/参数上报
+
+### 支持的下行指令
+
+| businessDataType | 说明 |
+|-----------------|------|
+| `1` | 开播指令 |
+| `2` | 停播指令 |
+| `17` | 参数查询 |
+| `24` | 授时同步 |
+
+### 消息认证
+
+所有 MQTT 消息需包含 `uuid` 和 `secret` 字段，校验规则：`MD5(uuid + secret_key) == secret`

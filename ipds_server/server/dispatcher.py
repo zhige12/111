@@ -30,6 +30,7 @@ class Dispatcher:
         self._packet_details: list[dict] = []  # Detailed packet info for web
         self._max_details = 100
         self.tcp_server = None  # Set by TCPServer after creation
+        self.mqtt_handler = None  # Set by main.py after MQTT init
 
         # Register built-in packet templates
         register_defaults()

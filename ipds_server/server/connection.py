@@ -21,8 +21,13 @@ class Connection:
         self.connect_time = time.time()
         self.last_heartbeat = time.time()
         self.session_id_counter = 0
-        self.physical_addr: Optional[str] = None  # 终端物理地址
-        self.auth_status: bool = False            # 认证状态
+        self.physical_addr: Optional[str] = None
+        self.logic_addr: Optional[str] = None
+        self.work_status: int = 0
+        self.network_mode: str = "其它"
+        self.back_mode: str = ""
+        self.remote_ip: str = str(self.remote_addr[0]) if self.remote_addr else ""
+        self.auth_status: bool = False
         self.read_buffer = PacketBuffer()
         self._config = config
         self._closed = False
@@ -89,6 +94,11 @@ class Connection:
         return {
             "remote_addr": str(self.remote_addr),
             "physical_addr": self.physical_addr or "未注册",
+            "logic_addr": self.logic_addr or "未注册",
+            "work_status": self.work_status,
+            "network_mode": self.network_mode,
+            "back_mode": self.back_mode,
+            "remote_ip": self.remote_ip,
             "connect_time": self.connect_time,
             "last_heartbeat": self.last_heartbeat,
             "auth_status": self.auth_status,

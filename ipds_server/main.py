@@ -15,6 +15,8 @@ from protocol.heartbeat import parse_heartbeat_data, build_heartbeat_response
 from protocol.models import HeartbeatData
 from protocol.auth import parse_auth_request, build_auth_response
 from protocol.ip_phone import parse_ip_phone_packet, build_ip_phone_response
+from server.mqtt_client import MqttClient
+from server.mqtt_handler import MqttHandler
 
 # ── Logging setup ──────────────────────────────────────────────
 
@@ -65,9 +67,10 @@ async def handle_heartbeat(conn, packet_data):
 
     hb: HeartbeatData = hb_result.data
 
-    # Update connection logical address from source_code (数据源对象编码)
     if body.source_code:
-        conn.physical_addr = body.source_code  # Store as logical address
+        conn.physical_addr = body.source_code
+    conn.logic_addr = body.source_code
+    conn.work_status = hb.work_status
 
     # Log heartbeat details (DEBUG only — web shows them)
     status_name = WorkStatus(hb.work_status).name if hb.work_status in (1, 2, 3) else f"unknown({hb.work_status})"
@@ -170,6 +173,19 @@ async def handle_ip_phone(conn, ip_phone_data):
 
 # ── Main ───────────────────────────────────────────────────────
 
+async def _terminal_report_loop(mqtt_handler, interval: int = 60):
+    """Periodically publish terminal status list to platform via MQTT."""
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await mqtt_handler.publish_terminal_list()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logging.getLogger("ipds").exception(f"Terminal report loop error: {e}")
+        await asyncio.sleep(interval)
+
+
 async def main():
     config = load_config()
     setup_logging()
@@ -195,6 +211,18 @@ async def main():
     tcp_server = TCPServer(config, dispatcher)
     await tcp_server.start()
 
+    # Create and start MQTT client
+    mqtt_client = MqttClient(config)
+    mqtt_handler = MqttHandler(config, mqtt_client, dispatcher, tcp_server)
+    mqtt_client.on_message = mqtt_handler.handle_message
+    dispatcher.mqtt_handler = mqtt_handler
+    mqtt_client.start()
+
+    logger.info(f"  MQTT: {config.mqtt_host}:{config.mqtt_port} user={config.mqtt_username}")
+
+    # Periodic terminal status reporting (every 60 seconds)
+    report_task = asyncio.create_task(_terminal_report_loop(mqtt_handler, interval=60))
+
     # Create and start Web server
     web_app = create_app(tcp_server, dispatcher, config)
     web_config = uvicorn.Config(
@@ -215,11 +243,17 @@ async def main():
     except (KeyboardInterrupt, asyncio.CancelledError):
         logger.info("Shutting down...")
     finally:
+        report_task.cancel()
         web_task.cancel()
+        try:
+            await report_task
+        except asyncio.CancelledError:
+            pass
         try:
             await web_task
         except asyncio.CancelledError:
             pass
+        mqtt_client.stop()
         await tcp_server.stop()
         logger.info("Server stopped.")
 

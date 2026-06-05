@@ -62,7 +62,7 @@ def parse_heartbeat_data(raw: bytes) -> ParseResult:
         return ParseResult(success=False, error=str(e), raw_bytes=raw)
 
 
-def build_heartbeat_response(session_id: int, timestamp: int | None = None) -> bytes:
+def build_heartbeat_response(session_id: int, timestamp: int | None = None, business_type: int = 0x10) -> bytes:
     """Build heartbeat response (一般应答 with timestamp for time sync)."""
     if timestamp is None:
         timestamp = now_utc()
@@ -72,7 +72,7 @@ def build_heartbeat_response(session_id: int, timestamp: int | None = None) -> b
     desc = "OK"
     desc_bytes = desc.encode("gbk")
     data = bytearray()
-    data.append(0)  # result_code = success
+    data.append(0)
     data.append(len(desc_bytes))
     data.extend(desc_bytes)
     data.extend(struct.pack(">I", timestamp))
@@ -80,7 +80,7 @@ def build_heartbeat_response(session_id: int, timestamp: int | None = None) -> b
     body = PacketBody(
         source_code="000000000000000000",
         target_count=0,
-        business_type=0x10,
+        business_type=business_type,
         data_length=len(data),
         data=bytes(data),
     )

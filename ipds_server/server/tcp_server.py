@@ -131,14 +131,15 @@ class TCPServer:
             self.connections.pop(old_key, None)
 
         self.connections[physical_addr] = conn
+
+    def get_connection(self, physical_addr: str):
         """Get a connection by physical address or remote address."""
         conn = self.connections.get(physical_addr)
         if conn:
             return conn
-        # Fallback: search by physical_addr attribute
-        for key, conn in self.connections.items():
-            if conn.physical_addr == physical_addr:
-                return conn
+        for key, c in self.connections.items():
+            if c.physical_addr == physical_addr:
+                return c
         return None
 
     def list_connections(self) -> list[dict]:

@@ -52,7 +52,12 @@ def setup_logging(level: int = logging.DEBUG):
     root.addHandler(handler)
 
 
-# ── Business handlers (placeholder — filled in Phase 3-6) ──────
+# ── DUP parameter parsing from heartbeat ext_data ──────────────
+
+from protocol.dup_params import parse_dup_params
+
+
+# ── Business handlers ──────────────────────────────────────────
 
 async def handle_heartbeat(conn, packet_data):
     """Handle heartbeat packets (Phase 3)."""
@@ -67,9 +72,11 @@ async def handle_heartbeat(conn, packet_data):
 
     hb: HeartbeatData = hb_result.data
 
+    # PhyAddr = MAC from heartbeat body, LogicAddr = SourceLogic from packet header
+    if hb.physical_addr:
+        conn.physical_addr = hb.physical_addr
     if body.source_code:
-        conn.physical_addr = body.source_code
-    conn.logic_addr = body.source_code
+        conn.logic_addr = body.source_code
     conn.work_status = hb.work_status
 
     # Log heartbeat details (DEBUG only — web shows them)
@@ -77,20 +84,30 @@ async def handle_heartbeat(conn, packet_data):
     logger.debug(
         f"[{conn.physical_addr or conn.remote_addr}] Heartbeat | "
         f"status={status_name} | first_register={'Y' if hb.first_register else 'N'} | "
-        f"logical_addr={body.source_code}"
+        f"physical={hb.physical_addr} | logic={body.source_code}"
     )
 
-    # Log extension data if present
     if hb.ext_data:
-        ext_hex = hb.ext_data.hex()
-        logger.debug(f"  扩展数据(hex): {ext_hex}")
-        # Try JSON parse
-        try:
-            import json
-            ext_json = json.loads(hb.ext_data.decode("utf-8"))
-            logger.debug(f"  扩展数据(json): {ext_json}")
-        except Exception:
-            pass
+        if hb.ext_type == 2:
+            count = parse_dup_params(hb.ext_data, conn.params)
+            if count > 0:
+                if "adBackMode" in conn.params:
+                    conn.back_mode = conn.params["adBackMode"]
+                if "adNetworkMode" in conn.params:
+                    conn.network_mode = conn.params["adNetworkMode"]
+                logger.debug(f"  DUP params parsed: {count} items")
+        elif hb.ext_type == 1:
+            try:
+                import json
+                j = json.loads(hb.ext_data.decode("utf-8"))
+                conn.params.update(j)
+                if "adBackMode" in j:
+                    conn.back_mode = j["adBackMode"]
+                if "adNetworkMode" in j:
+                    conn.network_mode = j["adNetworkMode"]
+                logger.debug(f"  JSON ext_data parsed: {len(j)} keys")
+            except Exception as e:
+                logger.debug(f"  JSON ext_data parse error: {e}")
 
     # Send heartbeat response with timestamp
     response = build_heartbeat_response(conn.next_session_id())
@@ -143,34 +160,6 @@ async def handle_auth(conn, packet_data):
     await conn.send_packet(response)
 
 
-async def handle_ip_phone(conn, ip_phone_data):
-    """Handle IP Phone packets (Phase 6)."""
-    logger = logging.getLogger("ipds.handler")
-
-    ip_hdr = ip_phone_data.get("header")
-    ip_data = ip_phone_data.get("data")
-
-    if not ip_data:
-        logger.warning(f"[{conn.remote_addr}] IP Phone parse error: no data")
-        return
-
-    # Log IP Phone details
-    logger.info(
-        f"[{conn.physical_addr or conn.remote_addr}] 🎤 IP话筒 | "
-        f"EBM_ID={ip_data.ebm_id} | 音量={ip_data.volume} | "
-        f"级别={ip_data.ebm_level} | 资源数={ip_data.resource_code_number}"
-    )
-
-    # Log resource codes
-    if ip_data.resource_codes:
-        for i, rc in enumerate(ip_data.resource_codes):
-            logger.debug(f"  资源编码[{i}]: {rc}")
-
-    # Send IP Phone response (back_code=0 for success)
-    response = build_ip_phone_response(back_code=0, back_data=b"OK")
-    await conn.send_packet(response)
-
-
 # ── Main ───────────────────────────────────────────────────────
 
 async def _terminal_report_loop(mqtt_handler, interval: int = 60):
@@ -188,7 +177,7 @@ async def _terminal_report_loop(mqtt_handler, interval: int = 60):
 
 async def main():
     config = load_config()
-    setup_logging()
+    setup_logging(logging.getLevelNamesMapping().get(config.log_level.upper(), logging.DEBUG))
 
     logger = logging.getLogger("ipds")
     logger.info("=" * 50)
@@ -199,13 +188,8 @@ async def main():
     logger.info(f"  HB timeout: {config.heartbeat_timeout}s")
     logger.info("=" * 50)
 
-    # Create dispatcher and register handlers
+    # Create dispatcher
     dispatcher = Dispatcher(config)
-    dispatcher.register(BusinessType.HEARTBEAT, handle_heartbeat)
-    dispatcher.register(BusinessType.START, handle_broadcast_start)
-    dispatcher.register(BusinessType.STOP, handle_broadcast_stop)
-    dispatcher.register(BusinessType.AUTH, handle_auth)
-    dispatcher.register("ip_phone", handle_ip_phone)
 
     # Create and start TCP server
     tcp_server = TCPServer(config, dispatcher)
@@ -217,6 +201,64 @@ async def main():
     mqtt_client.on_message = mqtt_handler.handle_message
     dispatcher.mqtt_handler = mqtt_handler
     mqtt_client.start()
+
+    # Register handlers (handle_ip_phone is a closure that captures mqtt_handler)
+    async def handle_ip_phone(conn, ip_phone_data):
+        ip_data = ip_phone_data.get("data")
+        if not ip_data:
+            logger.warning(f"[{conn.remote_addr}] IP Phone parse error: no data")
+            return
+
+        # ── 00-suffix logic address fix (ref: GxDevice.cs:1165-1205) ──
+        logic_addr = ip_data.source_logic
+        if logic_addr and logic_addr != "0" * len(logic_addr) and logic_addr[-2:] == "00":
+            cfg_fix = config.ip_mic_00_modify
+            if cfg_fix and cfg_fix != "00":
+                logic_addr = logic_addr[:-2] + cfg_fix
+            else:
+                phy_addr = conn.physical_addr or ""
+                if phy_addr and len(logic_addr) >= 16:
+                    area_prefix = logic_addr[:16]
+                    found = tcp_server.find_logic_addr_by_phy_addr(phy_addr, area_prefix)
+                    if found:
+                        logic_addr = found
+            if logic_addr[-2:] == "00":
+                logic_addr = logic_addr[:-2] + "01"
+
+            if logic_addr != ip_data.source_logic:
+                logger.info(
+                    f"[{conn.physical_addr}] 0x49 logic fix: "
+                    f"{ip_data.source_logic} → {logic_addr}"
+                )
+                ip_data.source_logic = logic_addr
+
+        # ── Physical address fix (ref: GxDevice.cs:1207-1213) ──
+        if not conn.physical_addr and ip_data.source_logic:
+            for c in tcp_server.connections.values():
+                if c.logic_addr == ip_data.source_logic and c.physical_addr:
+                    conn.physical_addr = c.physical_addr
+                    logger.info(f"[0x49] PhyAddr fix: {conn.physical_addr}")
+                    break
+
+        logger.info(
+            f"[{conn.physical_addr or conn.remote_addr}] 0x49 | "
+            f"powerSwitch={ip_data.power_switch} | volume={ip_data.volume} | "
+            f"ebm_class={ip_data.ebm_class} | ebm_level={ip_data.ebm_level} | "
+            f"resource_codes={ip_data.resource_codes}"
+        )
+
+        if ip_data.power_switch in (0x01, 0x02):
+            await mqtt_handler.handle_ip_phone_live(conn, ip_data)
+        else:
+            from protocol.ip_phone import build_ip_phone_response
+            response = build_ip_phone_response(back_code=0, back_data=b"OK")
+            await conn.send_packet(response)
+
+    dispatcher.register(BusinessType.HEARTBEAT, handle_heartbeat)
+    dispatcher.register(BusinessType.START, handle_broadcast_start)
+    dispatcher.register(BusinessType.STOP, handle_broadcast_stop)
+    dispatcher.register(BusinessType.AUTH, handle_auth)
+    dispatcher.register("ip_phone", handle_ip_phone)
 
     logger.info(f"  MQTT: {config.mqtt_host}:{config.mqtt_port} user={config.mqtt_username}")
 

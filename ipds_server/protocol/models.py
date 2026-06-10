@@ -103,23 +103,24 @@ class GeneralResponseData:
     timestamp: int = 0                     # 4B 时间戳
 
 
-# ── IP Phone header (5 bytes, no magic/crc) ────────────────────
+# ── IP Phone header (9 bytes, no magic/crc) ────────────────────
 @dataclass
 class IPPhoneHeader:
     head: int = 0x49                       # 1B 报头标识
-    version: int = 0                       # 1B 版本号
+    version: int = 0                       # 2B 版本号
     protocol_type: int = 0                 # 1B 协议类型
     platform_type: int = 0                 # 1B 平台类型
-    data_length: int = 0                   # 1B 数据长度
+    data_length: int = 0                   # 4B 数据长度
 
 
 # ── IP Phone data ──────────────────────────────────────────────
 @dataclass
 class IPPhoneData:
-    ebm_id: str = ""                       # 消息编码
-    power_switch: int = 0                  # 1B 电源开关
+    ebm_id: str = ""                       # 15B 消息编码 (BCD hex)
+    source_logic: str = ""                 # 9B 源逻辑地址 (BCD hex, ebm_id前9字节重叠)
+    power_switch: int = 0                  # 1B 电源开关 (1=开播 2=停播)
     ebm_class: int = 0                     # 1B 终端类别
-    ebm_type: int = 0                      # 1B 终端类型
+    ebm_type: str = ""                     # 5B 终端类型 (ASCII)
     ebm_level: int = 0                     # 1B 终端级别
     start_time: int = 0                    # 4B 开始时间
     end_time: int = 0                      # 4B 结束时间
@@ -127,9 +128,7 @@ class IPPhoneData:
     resource_code_type: int = 0            # 1B 资源编码类型
     resource_code_number: int = 0          # 1B 资源编码个数
     resource_code_length: int = 0          # 1B 单个资源编码长度
-    resource_codes: list[str] = field(default_factory=list)
-    rds_freq: int = 0                      # 2B RDS频率
-    # ... additional fields as needed
+    resource_codes: list[str] = field(default_factory=list)  # 资源编码列表 (BCD hex)
 
 
 # ── IP Phone response (no header, no CRC) ──────────────────────

@@ -86,6 +86,30 @@ def parse_ebrid_23(ebr_id: str) -> EbrIdInfo:
     return EbrIdInfo("", "", "", "", "", "", ebr_id)
 
 
+def _logic_addr_18_to_ebr_23(logic_addr_18: str, res_sub_type: str = "01") -> str:
+    """Convert 18-digit logic address to 23-digit EBR ID.
+
+    18位: [0612][areaCode(12)][resSubTypeSeq(2)]
+    23位: [level(1)][areaCode(12)][0314][01][resSubType(2)][resSubTypeSeq(2)]
+
+    level is computed from area_code region segments.
+    """
+    if len(logic_addr_18) != 18:
+        return logic_addr_18
+
+    area = logic_addr_18[4:16]
+    n = logic_addr_18[16:18]
+
+    regions = [area[0:2], area[2:4], area[4:6], area[6:9], area[9:12]]
+    level = 1
+    for r in regions:
+        if int(r) == 0:
+            break
+        level += 1
+
+    return f"{level}{area}031401{res_sub_type}{n}"
+
+
 def _build_stream_aux_data(stream_url: str) -> bytes:
     """Build audio stream auxiliary data block for broadcast start.
 
@@ -219,26 +243,28 @@ class MqttHandler:
         for target_ebr_id in target_list:
             ebr = parse_ebrid_23(str(target_ebr_id))
             target_code = ebr.to_logic_addr_18()
-            conn = self.tcp_server.get_connection(target_code)
-            if not conn:
+
+            conns = self.find_connections_by_ebr_id(str(target_ebr_id))
+            if not conns:
                 logger.debug(
                     f"MQTT start broadcast: terminal {target_code} "
                     f"(ebr={ebr.raw}, type={ebr.res_sub_type_name}) not connected"
                 )
                 continue
 
-            source_code = _build_source_object_code(target_code)
-            packet = build_broadcast_start(
-                session_id=conn.next_session_id(),
-                source_code=source_code,
-                target_code=target_code,
-                data=data,
-                sign_flag=0,
-                sm2_private_key=self.config.sm2_private_key,
-            )
-            await conn.send_packet(packet)
-            sent += 1
-            logger.info(f"MQTT start broadcast sent to {target_code} ({ebr.res_sub_type_name})")
+            for conn in conns:
+                source_code = _build_source_object_code(target_code)
+                packet = build_broadcast_start(
+                    session_id=conn.next_session_id(),
+                    source_code=source_code,
+                    target_code=target_code,
+                    data=data,
+                    sign_flag=0,
+                    sm2_private_key=self.config.sm2_private_key,
+                )
+                await conn.send_packet(packet)
+                sent += 1
+                logger.info(f"MQTT start broadcast sent to {conn.logic_addr or conn.physical_addr} ({ebr.res_sub_type_name})")
 
         logger.info(f"MQTT start broadcast: ebm_id={ebm_id}, sent={sent}/{len(target_list)}")
 
@@ -256,26 +282,28 @@ class MqttHandler:
         for target_ebr_id in target_list:
             ebr = parse_ebrid_23(str(target_ebr_id))
             target_code = ebr.to_logic_addr_18()
-            conn = self.tcp_server.get_connection(target_code)
-            if not conn:
+
+            conns = self.find_connections_by_ebr_id(str(target_ebr_id))
+            if not conns:
                 logger.debug(
                     f"MQTT stop broadcast: terminal {target_code} "
                     f"(ebr={ebr.raw}, type={ebr.res_sub_type_name}) not connected"
                 )
                 continue
 
-            source_code = _build_source_object_code(target_code)
-            packet = build_broadcast_stop(
-                session_id=conn.next_session_id(),
-                source_code=source_code,
-                target_code=target_code,
-                ebm_id=ebm_id,
-                sign_flag=0,
-                sm2_private_key=self.config.sm2_private_key,
-            )
-            await conn.send_packet(packet)
-            sent += 1
-            logger.info(f"MQTT stop broadcast sent to {target_code} ({ebr.res_sub_type_name})")
+            for conn in conns:
+                source_code = _build_source_object_code(target_code)
+                packet = build_broadcast_stop(
+                    session_id=conn.next_session_id(),
+                    source_code=source_code,
+                    target_code=target_code,
+                    ebm_id=ebm_id,
+                    sign_flag=0,
+                    sm2_private_key=self.config.sm2_private_key,
+                )
+                await conn.send_packet(packet)
+                sent += 1
+                logger.info(f"MQTT stop broadcast sent to {conn.logic_addr or conn.physical_addr} ({ebr.res_sub_type_name})")
 
         logger.info(f"MQTT stop broadcast: ebm_id={ebm_id}, sent={sent}/{len(target_list)}")
 
@@ -349,6 +377,7 @@ class MqttHandler:
                 "adBackMode": conn.back_mode,
                 "adWorkState": {0: "未知", 1: "空闲", 2: "工作中", 3: "故障"}.get(conn.work_status, "未知"),
             }
+            jores.update(conn.params)
         else:
             jores = {
                 "businessDataType": "17",
@@ -374,15 +403,173 @@ class MqttHandler:
 
         for target_ebr_id in target_list:
             ebr = parse_ebrid_23(str(target_ebr_id))
-            target_code = ebr.to_logic_addr_18()
-            conn = self.tcp_server.get_connection(target_code)
-            if not conn:
-                continue
 
-            from protocol.heartbeat import build_heartbeat_response
+            conns = self.find_connections_by_ebr_id(str(target_ebr_id))
+            for conn in conns:
+                from protocol.heartbeat import build_heartbeat_response
 
-            response = build_heartbeat_response(conn.next_session_id(), business_type=0x18)
-            await conn.send_packet(response)
-            sent += 1
+                response = build_heartbeat_response(conn.next_session_id(), business_type=0x18)
+                await conn.send_packet(response)
+                sent += 1
 
         logger.info(f"MQTT time sync: sent={sent}/{len(target_list)}")
+
+    # ── 0x49 upstream: adapter/microphone live broadcast ────────
+
+    async def handle_ip_phone_live(self, conn, ip_data):
+        """Handle 0x49 IP Phone/Adapter live broadcast start/stop.
+
+        Called from main.py handle_ip_phone after parsing the 0x49 packet.
+        1. Reply to adapter with RTSP push address (for start)
+        2. Publish MQTT to platform (ebs/dev2plat/0x49/4/{guid})
+        """
+        from datetime import datetime, timedelta
+        from protocol.ip_phone import build_ip_phone_response
+
+        if ip_data.power_switch == 0x01:
+            guid = str(uuid.uuid4())
+            phy_addr = conn.physical_addr or ""
+
+            is_lan = conn.remote_ip.startswith(self.config.rtsp_lan_template)
+            if is_lan:
+                push_host = self.config.rtsp_push_host
+                push_port = self.config.rtsp_push_port
+            else:
+                push_host = self.config.rtsp_push_host_out
+                push_port = self.config.rtsp_push_port_out
+
+            rtsp_url = f"rtsp://{push_host}:{push_port}/{phy_addr}/{guid}"
+
+            back_data = f"distribution:RTSP,{rtsp_url}".encode("ascii")
+            response = build_ip_phone_response(back_code=0, back_data=back_data)
+            await conn.send_packet(response)
+            logger.info(f"0x49 start: replied RTSP to {phy_addr} => {rtsp_url}")
+
+            target_ebr_list = self._resource_codes_to_ebr_ids(ip_data.resource_codes)
+
+            now = datetime.now()
+            end = now + timedelta(hours=self.config.live_duration_hours)
+
+            joo = {
+                "ebmId": ip_data.ebm_id,
+                "srcPhysicalAddress": phy_addr,
+                "srcLogicAddress": ip_data.source_logic,
+                "powerSwitch": "1",
+                "ebmClass": str(ip_data.ebm_class),
+                "ebmType": ip_data.ebm_type or "00000",
+                "ebmLevel": str(ip_data.ebm_level),
+                "protocolType": "4",
+                "startTime": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "endTime": end.strftime("%Y-%m-%d %H:%M:%S"),
+                "volume": str(ip_data.volume),
+                "rtspServerAddress": rtsp_url,
+                "targetEbrIdList": target_ebr_list,
+            }
+
+            topic = MqttClient.build_topic("ebs", "dev2plat", "0x49", "4", guid)
+            self.mqtt_client.publish(topic, joo)
+            logger.info(f"0x49 start published: topic={topic}, targets={len(target_ebr_list)}")
+
+        elif ip_data.power_switch == 0x02:
+            guid = str(uuid.uuid4())
+            phy_addr = conn.physical_addr or ""
+
+            response = build_ip_phone_response(
+                back_code=0,
+                back_data=b"\x00" * 8,
+            )
+            await conn.send_packet(response)
+            logger.info(f"0x49 stop: replied to {phy_addr}")
+
+            joo = {
+                "ebmId": ip_data.ebm_id,
+                "srcPhysicalAddress": phy_addr,
+                "srcLogicAddress": ip_data.source_logic,
+                "powerSwitch": "2",
+            }
+
+            topic = MqttClient.build_topic("ebs", "dev2plat", "0x49", "4", guid)
+            self.mqtt_client.publish(topic, joo)
+            logger.info(f"0x49 stop published: topic={topic}")
+
+    # ── Area prefix matching ────────────────────────────────────
+
+    def find_connections_by_ebr_id(self, ebr_id: str) -> list:
+        """Find matching connections by EBR ID (23-digit).
+
+        If ebr_id is a specific device (res_sub_type_seq != "00"), exact match.
+        If ebr_id is an area code (res_sub_type_seq == "00"), prefix match all.
+        """
+        ebr = parse_ebrid_23(ebr_id)
+        target_code = ebr.to_logic_addr_18()
+
+        if ebr.res_sub_type_seq != "00":
+            conn = self.tcp_server.get_connection(target_code)
+            return [conn] if conn else []
+
+        area_prefix = ebr.area_code
+        results = []
+        for conn in self.tcp_server.connections.values():
+            if conn.logic_addr and len(conn.logic_addr) >= 16:
+                conn_area = conn.logic_addr[4:16]
+                if self._area_match(area_prefix, conn_area):
+                    if conn.is_alive():
+                        results.append(conn)
+        return results
+
+    @staticmethod
+    def _area_match(target_area: str, conn_area: str) -> bool:
+        """Area prefix matching (trailing zeros = higher level).
+
+        Reference: ComponentData.AddrFormat()
+        """
+        t = MqttHandler._strip_trailing_zeros(target_area)
+        c = MqttHandler._strip_trailing_zeros(conn_area)
+        return c.startswith(t) or t.startswith(c)
+
+    @staticmethod
+    def _strip_trailing_zeros(addr: str) -> str:
+        """Strip trailing zero segments from area code.
+
+        12-digit area: [sheng 2][shi 2][xian 2][zhen 3][cun 3]
+        Strips from right: cun(3), zhen(3), xian(2), shi(2)
+        """
+        segments = [
+            (9, 3),   # cun
+            (6, 3),   # zhen  (note: offset 6, len 3 for "206" style)
+        ]
+        a = addr[:12]
+        if len(a) >= 12 and a[9:12] == "000":
+            a = a[:9]
+        else:
+            return a
+        if len(a) >= 9 and a[6:9] == "000":
+            a = a[:6]
+        else:
+            return a
+        if len(a) >= 6 and a[4:6] == "00":
+            a = a[:4]
+        else:
+            return a
+        if len(a) >= 4 and a[2:4] == "00":
+            a = a[:2]
+        else:
+            return a
+        return a
+
+    @staticmethod
+    def _resource_codes_to_ebr_ids(resource_codes: list[str]) -> list[str]:
+        """Convert BCD resource codes from 0x49 packet to 23-digit EBR IDs.
+
+        Each resource_code is 9 bytes BCD = 18 hex digits.
+        Extract: area_code (14 hex chars after "0612") -> 18-digit logic addr
+        Then convert to 23-digit with ToLogicAddr23(logic, "01").
+        """
+        results = []
+        for rc_bcd in resource_codes:
+            if len(rc_bcd) == 18:
+                results.append(_logic_addr_18_to_ebr_23(rc_bcd))
+            elif len(rc_bcd) == 14:
+                logic18 = "0612" + rc_bcd
+                results.append(_logic_addr_18_to_ebr_23(logic18))
+        return results

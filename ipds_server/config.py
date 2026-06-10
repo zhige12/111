@@ -9,7 +9,9 @@ class ServerConfig:
     """IPDS server configuration."""
 
     # TCP server
-    tcp_host: str = "0.0.0.0"
+    # tcp_host: str = "192.168.200.122"
+    # tcp_port: int = 53610
+    tcp_host: str = "192.168.31.67"
     tcp_port: int = 53610
 
     # Web server
@@ -31,30 +33,52 @@ class ServerConfig:
     sm2_private_key: str = "3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8"
 
     # MQTT
-    # mqtt_host: str = "127.0.0.1"
-    # mqtt_port: int = 1883
-    # mqtt_username: str = "yjgb"
-    # mqtt_password: str = "m7VsaytKPTFfGENI"
-    # mqtt_secret_key: str = "bigdata450000000000"
-    # mqtt_keepalive: int = 60
-    # mqtt_log_enabled: bool = True
-    mqtt_host: str = "192.168.200.122"
+    mqtt_host: str = "172.16.3.77"
     mqtt_port: int = 1883
-    mqtt_username: str = "zhang"
-    mqtt_password: str = "mqtt1884829"
+    mqtt_username: str = "yjgb"
+    mqtt_password: str = "m7VsaytKPTFfGENI"
     mqtt_secret_key: str = "bigdata450000000000"
     mqtt_keepalive: int = 60
     mqtt_log_enabled: bool = True
+    # mqtt_host: str = "192.168.200.122"  # 172.16.3.77
+    # mqtt_port: int = 1883
+    # mqtt_username: str = "zhang"        # yjgb
+    # mqtt_password: str = "mqtt1884829"  # m7VsaytKPTFfGENI
+    # mqtt_secret_key: str = "bigdata450000000000"  
+    # mqtt_keepalive: int = 60
+    # mqtt_log_enabled: bool = True
+
+    # RTSP (内网)
+    rtsp_push_host: str = "127.0.0.1"
+    rtsp_push_port: int = 554
+    rtsp_pull_host: str = "127.0.0.1"
+    rtsp_pull_port: int = 554
+
+    # RTSP (外网)
+    rtsp_push_host_out: str = "127.0.0.1"
+    rtsp_push_port_out: int = 554
+    rtsp_pull_host_out: str = "127.0.0.1"
+    rtsp_pull_port_out: int = 554
+
+    # RTSP (通用)
+    rtsp_lan_template: str = "192."
+    live_duration_hours: int = 24
 
     # Cleanup interval
     cleanup_interval: int = 30  # seconds
+
+    # IP Mic 00-end logic address fix
+    ip_mic_00_modify: str = "00"
+
+    # Logging
+    log_level: str = "DEBUG"
 
 
 def load_config() -> ServerConfig:
     """Load configuration from environment variables or defaults."""
     return ServerConfig(
-        tcp_host=os.getenv("IPDS_TCP_HOST", "0.0.0.0"),
-        tcp_port=int(os.getenv("IPDS_TCP_PORT", "53610")),
+        # tcp_host=os.getenv("IPDS_TCP_HOST", "192.168.200.122"),
+        # tcp_port=int(os.getenv("IPDS_TCP_PORT", "53610")),
         web_host=os.getenv("IPDS_WEB_HOST", "0.0.0.0"),
         web_port=int(os.getenv("IPDS_WEB_PORT", "8080")),
         auth_username=os.getenv("IPDS_AUTH_USERNAME", "admin"),
@@ -64,11 +88,16 @@ def load_config() -> ServerConfig:
         source_object_code=os.getenv("IPDS_SOURCE_CODE", "000000000000000001"),
         sm2_private_key=os.getenv("IPDS_SM2_PRIVATE_KEY", "3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8"),
         cleanup_interval=int(os.getenv("IPDS_CLEANUP_INTERVAL", "30")),
-        # mqtt_host=os.getenv("IPDS_MQTT_HOST", "127.0.0.1"),
-        # mqtt_port=int(os.getenv("IPDS_MQTT_PORT", "1883")),
-        # mqtt_username=os.getenv("IPDS_MQTT_USERNAME", "yjgb"),
-        # mqtt_password=os.getenv("IPDS_MQTT_PASSWORD", "m7VsaytKPTFfGENI"),
-        # mqtt_secret_key=os.getenv("IPDS_MQTT_SECRET_KEY", "bigdata450000000000"),
-        # mqtt_keepalive=int(os.getenv("IPDS_MQTT_KEEPALIVE", "60")),
-        # mqtt_log_enabled=os.getenv("IPDS_MQTT_LOG", "1") == "1",
+        rtsp_push_host=os.getenv("IPDS_RTSP_PUSH_HOST", "127.0.0.1"),
+        rtsp_push_port=int(os.getenv("IPDS_RTSP_PUSH_PORT", "554")),
+        rtsp_pull_host=os.getenv("IPDS_RTSP_PULL_HOST", "127.0.0.1"),
+        rtsp_pull_port=int(os.getenv("IPDS_RTSP_PULL_PORT", "554")),
+        rtsp_push_host_out=os.getenv("IPDS_RTSP_PUSH_HOST_OUT", "127.0.0.1"),
+        rtsp_push_port_out=int(os.getenv("IPDS_RTSP_PUSH_PORT_OUT", "554")),
+        rtsp_pull_host_out=os.getenv("IPDS_RTSP_PULL_HOST_OUT", "127.0.0.1"),
+        rtsp_pull_port_out=int(os.getenv("IPDS_RTSP_PULL_PORT_OUT", "554")),
+        rtsp_lan_template=os.getenv("IPDS_RTSP_LAN_TEMPLATE", "192."),
+        live_duration_hours=int(os.getenv("IPDS_LIVE_DURATION_HOURS", "24")),
+        ip_mic_00_modify=os.getenv("IPDS_IP_MIC_00_MODIFY", "00"),
+        log_level=os.getenv("IPDS_LOG_LEVEL", "DEBUG"),
     )

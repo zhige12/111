@@ -142,6 +142,29 @@ class TCPServer:
                 return c
         return None
 
+    def find_logic_addr_by_phy_addr(self, phy_addr: str, area_prefix: str) -> str | None:
+        """Reverse-lookup a logic_addr by physical address + area prefix.
+
+        Equivalent to Ipds_net6 LogicAddrToPhyAddr reverse lookup.
+        Used by the 00-suffix logic address fix for IP mic/adapter 0x49 packets.
+
+        Args:
+            phy_addr: Physical address (MAC hex string).
+            area_prefix: The 16-digit area prefix (logic_addr without last 2 digits).
+                         Only connections in the same area segment are considered.
+
+        Returns:
+            A matching non-00-suffix logic_addr, or None.
+        """
+        for conn in self.connections.values():
+            if conn.physical_addr != phy_addr:
+                continue
+            if not conn.logic_addr or len(conn.logic_addr) < 18:
+                continue
+            if conn.logic_addr[:16] == area_prefix and conn.logic_addr[-2:] != "00":
+                return conn.logic_addr
+        return None
+
     def list_connections(self) -> list[dict]:
         """Return list of all active connections (for Web API)."""
         return [conn.to_dict() for conn in self.connections.values()]

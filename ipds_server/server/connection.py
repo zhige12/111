@@ -28,6 +28,7 @@ class Connection:
         self.back_mode: str = ""
         self.remote_ip: str = str(self.remote_addr[0]) if self.remote_addr else ""
         self.auth_status: bool = False
+        self.params: dict = {}
         self.read_buffer = PacketBuffer()
         self._config = config
         self._closed = False
@@ -104,6 +105,7 @@ class Connection:
             "auth_status": self.auth_status,
             "alive": self.is_alive(),
             "session_id": self.session_id_counter,
+            "params": self.params,
         }
 
     def __repr__(self):

@@ -31,7 +31,7 @@ def parse_heartbeat_data(raw: bytes) -> ParseResult:
             return ParseResult(success=False, error="Phys addr truncated", raw_bytes=raw)
 
         phys_raw = raw[off:off + phys_addr_len]
-        phys_addr = ''.join(['%d%d' % ((b >> 4) & 0xF, b & 0xF) for b in phys_raw])
+        phys_addr = ''.join(['%02X' % b for b in phys_raw])
         off += phys_addr_len
 
         ext_type = 0
@@ -39,8 +39,8 @@ def parse_heartbeat_data(raw: bytes) -> ParseResult:
         ext_data = b""
         if off < len(raw):
             ext_type = raw[off]; off += 1
-        if off < len(raw):
-            ext_length = raw[off]; off += 1
+        if off + 4 <= len(raw):
+            ext_length = struct.unpack_from(">I", raw, off)[0]; off += 4
             if off + ext_length <= len(raw):
                 ext_data = raw[off:off + ext_length]
                 off += ext_length

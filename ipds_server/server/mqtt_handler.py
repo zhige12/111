@@ -30,7 +30,7 @@ RES_SUB_TYPE_NAMES = {
 
 DISTRICT_LEVEL_NAMES = {
     "1": "中央", "2": "省", "3": "市",
-    "4": "县", "5": "乡", "6": "村",
+    "4": "县", "5": "镇", "6": "村",
 }
 
 
@@ -135,10 +135,27 @@ def _build_stream_aux_data(stream_url: str) -> bytes:
 def _build_source_object_code(target_code: str) -> str:
     """Build source object code from target terminal code (18-digit BCD).
 
-    Layout: "0612" + regional(13 digits from target) + "01"
+    Layout: "0612" + area(12) + seq(2)  — same as target_code
+    Fallback when platform does not provide srcEbrId.
     """
-    regional = target_code[:13] if len(target_code) >= 13 else target_code.ljust(13, "0")
-    return f"0612{regional}01"
+    if len(target_code) == 18:
+        return target_code
+    return target_code.ljust(18, "0")[:18]
+
+
+def _src_ebr_to_source_code(src_ebr_id: str) -> str:
+    """Convert platform srcEbrId (23-digit) to 18-digit source object code.
+
+    Reference: Ipds_net6 LogicAddrHelper.ToLogicAddr18
+    Layout: "0612" + area(12) + n(2)
+    """
+    if len(src_ebr_id) == 23:
+        area = src_ebr_id[1:13]
+        n = src_ebr_id[21:23]
+        return f"0612{area}{n}"
+    if len(src_ebr_id) == 18:
+        return src_ebr_id
+    return src_ebr_id
 
 
 class MqttHandler:
@@ -209,8 +226,14 @@ class MqttHandler:
         start_time_str = str(joo.get("startTime", ""))
         end_time_str = str(joo.get("endTime", ""))
 
-        start_ts = str_to_utc(start_time_str) if start_time_str else now_utc()
-        end_ts = str_to_utc(end_time_str) if end_time_str else (now_utc() + 3600)
+        src_ebr_id = str(joo.get("srcEbrId", ""))
+        if src_ebr_id:
+            source_code = _src_ebr_to_source_code(src_ebr_id)
+        else:
+            source_code = ""
+
+        start_ts = str_to_utc(start_time_str, self.config.play_time_use_utc) if start_time_str else now_utc()
+        end_ts = str_to_utc(end_time_str, self.config.play_time_use_utc) if end_time_str else (now_utc() + 3600)
 
         target_list = joo.get("targetEbrIdList", [])
         if not target_list:
@@ -253,10 +276,10 @@ class MqttHandler:
                 continue
 
             for conn in conns:
-                source_code = _build_source_object_code(target_code)
+                sc = source_code or _build_source_object_code(target_code)
                 packet = build_broadcast_start(
                     session_id=conn.next_session_id(),
-                    source_code=source_code,
+                    source_code=sc,
                     target_code=target_code,
                     data=data,
                     sign_flag=0,
@@ -278,6 +301,9 @@ class MqttHandler:
             logger.warning("MQTT stop broadcast: no targetEbrIdList")
             return
 
+        src_ebr_id = str(joo.get("srcEbrId", ""))
+        source_code = _src_ebr_to_source_code(src_ebr_id) if src_ebr_id else ""
+
         sent = 0
         for target_ebr_id in target_list:
             ebr = parse_ebrid_23(str(target_ebr_id))
@@ -292,10 +318,10 @@ class MqttHandler:
                 continue
 
             for conn in conns:
-                source_code = _build_source_object_code(target_code)
+                sc = source_code or _build_source_object_code(target_code)
                 packet = build_broadcast_stop(
                     session_id=conn.next_session_id(),
-                    source_code=source_code,
+                    source_code=sc,
                     target_code=target_code,
                     ebm_id=ebm_id,
                     sign_flag=0,
@@ -398,18 +424,23 @@ class MqttHandler:
 
     async def _on_time_sync(self, joo: dict):
         """Platform requests time sync for targeted terminals."""
+        from protocol.heartbeat import build_time_sync_packet
         target_list = joo.get("targetEbrIdList", [])
         sent = 0
 
         for target_ebr_id in target_list:
             ebr = parse_ebrid_23(str(target_ebr_id))
+            target_code = ebr.to_logic_addr_18()
 
             conns = self.find_connections_by_ebr_id(str(target_ebr_id))
             for conn in conns:
-                from protocol.heartbeat import build_heartbeat_response
-
-                response = build_heartbeat_response(conn.next_session_id(), business_type=0x18)
-                await conn.send_packet(response)
+                packet = build_time_sync_packet(
+                    conn.next_session_id(),
+                    source_code=self.config.source_object_code,
+                    target_code=conn.logic_addr or target_code,
+                    timing_offset=self.config.timing_offset,
+                )
+                await conn.send_packet(packet)
                 sent += 1
 
         logger.info(f"MQTT time sync: sent={sent}/{len(target_list)}")
@@ -424,7 +455,7 @@ class MqttHandler:
         2. Publish MQTT to platform (ebs/dev2plat/0x49/4/{guid})
         """
         from datetime import datetime, timedelta
-        from protocol.ip_phone import build_ip_phone_response
+        from protocol.ip_phone import build_ip_phone_response, to_message_code35
 
         if ip_data.power_switch == 0x01:
             guid = str(uuid.uuid4())
@@ -447,11 +478,11 @@ class MqttHandler:
 
             target_ebr_list = self._resource_codes_to_ebr_ids(ip_data.resource_codes)
 
-            now = datetime.now()
+            now = datetime.utcnow()
             end = now + timedelta(hours=self.config.live_duration_hours)
 
             joo = {
-                "ebmId": ip_data.ebm_id,
+                "ebmId": to_message_code35(ip_data.ebm_id),
                 "srcPhysicalAddress": phy_addr,
                 "srcLogicAddress": ip_data.source_logic,
                 "powerSwitch": "1",
@@ -482,7 +513,7 @@ class MqttHandler:
             logger.info(f"0x49 stop: replied to {phy_addr}")
 
             joo = {
-                "ebmId": ip_data.ebm_id,
+                "ebmId": to_message_code35(ip_data.ebm_id),
                 "srcPhysicalAddress": phy_addr,
                 "srcLogicAddress": ip_data.source_logic,
                 "powerSwitch": "2",

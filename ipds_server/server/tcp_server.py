@@ -76,13 +76,16 @@ class TCPServer:
                 self._stats["total_packets_received"] += 1
 
                 # Log raw hex for debugging (first 64 bytes)
-                logger.debug(f"[{remote}] RAW [{len(data)}B]: {data[:64].hex()}")
+                raw_hex = data[:64].hex()
+                if len(data) > 64:
+                    raw_hex += "..."
+                logger.debug(f"[{remote}] RAW [{len(data)}B]: {raw_hex}")
 
                 # Check for IP Phone protocol (0x49 header)
                 if is_ip_phone_packet(data):
                     ip_result = parse_ip_phone_packet(data)
                     if ip_result.success:
-                        await self.dispatcher.dispatch_ip_phone(conn, ip_result.data)
+                        await self.dispatcher.dispatch_ip_phone(conn, ip_result.data, data.hex())
                     else:
                         self._stats["total_errors"] += 1
                         logger.warning(f"[{remote}] IP Phone parse error: {ip_result.error}")

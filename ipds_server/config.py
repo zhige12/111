@@ -27,7 +27,8 @@ class ServerConfig:
     heartbeat_interval: int = 30  # seconds
 
     # Platform resource encoding (18-digit BCD, 9 bytes)
-    source_object_code: str = "000000000000000001"
+    # Reference: App.config SourceCode default "061245000000000000"
+    source_object_code: str = "061245000000000000"
 
     # SM2 private key (hex, 32 bytes = 64 hex chars)
     sm2_private_key: str = "3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8"
@@ -49,16 +50,16 @@ class ServerConfig:
     # mqtt_log_enabled: bool = True
 
     # RTSP (内网)
-    rtsp_push_host: str = "127.0.0.1"
-    rtsp_push_port: int = 554
-    rtsp_pull_host: str = "127.0.0.1"
-    rtsp_pull_port: int = 554
+    rtsp_push_host: str = "172.16.3.59"
+    rtsp_push_port: int = 55082
+    rtsp_pull_host: str = "172.16.3.59"
+    rtsp_pull_port: int = 55082
 
     # RTSP (外网)
-    rtsp_push_host_out: str = "127.0.0.1"
-    rtsp_push_port_out: int = 554
-    rtsp_pull_host_out: str = "127.0.0.1"
-    rtsp_pull_port_out: int = 554
+    rtsp_push_host_out: str = "219.232.84.32"
+    rtsp_push_port_out: int = 55082
+    rtsp_pull_host_out: str = "219.232.84.32"
+    rtsp_pull_port_out: int = 55082
 
     # RTSP (通用)
     rtsp_lan_template: str = "192."
@@ -73,6 +74,17 @@ class ServerConfig:
     # Logging
     log_level: str = "DEBUG"
 
+    # Time handling for plat2dev
+    play_time_use_utc: bool = True
+
+    # Timing offset (hours) applied to heartbeat response timestamp and time sync (0x18)
+    # Reference: App.config TimingOffset
+    timing_offset: int = 0
+
+    # Time sync interval: send 0x18 time sync packet every N heartbeats
+    # Reference: GxDevice.cs line 1149 — if ((cnt % 60) == 0) TimeSync()
+    time_sync_interval: int = 60
+
 
 def load_config() -> ServerConfig:
     """Load configuration from environment variables or defaults."""
@@ -85,19 +97,22 @@ def load_config() -> ServerConfig:
         auth_password=os.getenv("IPDS_AUTH_PASSWORD", "admin123"),
         heartbeat_timeout=int(os.getenv("IPDS_HEARTBEAT_TIMEOUT", "60")),
         heartbeat_interval=int(os.getenv("IPDS_HEARTBEAT_INTERVAL", "30")),
-        source_object_code=os.getenv("IPDS_SOURCE_CODE", "000000000000000001"),
+        source_object_code=os.getenv("IPDS_SOURCE_CODE", "061245000000000000"),
         sm2_private_key=os.getenv("IPDS_SM2_PRIVATE_KEY", "3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8"),
         cleanup_interval=int(os.getenv("IPDS_CLEANUP_INTERVAL", "30")),
-        rtsp_push_host=os.getenv("IPDS_RTSP_PUSH_HOST", "127.0.0.1"),
-        rtsp_push_port=int(os.getenv("IPDS_RTSP_PUSH_PORT", "554")),
-        rtsp_pull_host=os.getenv("IPDS_RTSP_PULL_HOST", "127.0.0.1"),
-        rtsp_pull_port=int(os.getenv("IPDS_RTSP_PULL_PORT", "554")),
-        rtsp_push_host_out=os.getenv("IPDS_RTSP_PUSH_HOST_OUT", "127.0.0.1"),
-        rtsp_push_port_out=int(os.getenv("IPDS_RTSP_PUSH_PORT_OUT", "554")),
-        rtsp_pull_host_out=os.getenv("IPDS_RTSP_PULL_HOST_OUT", "127.0.0.1"),
-        rtsp_pull_port_out=int(os.getenv("IPDS_RTSP_PULL_PORT_OUT", "554")),
+        # rtsp_push_host=os.getenv("IPDS_RTSP_PUSH_HOST", "127.0.0.1"),
+        # rtsp_push_port=int(os.getenv("IPDS_RTSP_PUSH_PORT", "555")),
+        # rtsp_pull_host=os.getenv("IPDS_RTSP_PULL_HOST", "127.0.0.1"),
+        # rtsp_pull_port=int(os.getenv("IPDS_RTSP_PULL_PORT", "555")),
+        # rtsp_push_host_out=os.getenv("IPDS_RTSP_PUSH_HOST_OUT", "127.0.0.1"),
+        # rtsp_push_port_out=int(os.getenv("IPDS_RTSP_PUSH_PORT_OUT", "555")),
+        # rtsp_pull_host_out=os.getenv("IPDS_RTSP_PULL_HOST_OUT", "127.0.0.1"),
+        # rtsp_pull_port_out=int(os.getenv("IPDS_RTSP_PULL_PORT_OUT", "555")),
         rtsp_lan_template=os.getenv("IPDS_RTSP_LAN_TEMPLATE", "192."),
         live_duration_hours=int(os.getenv("IPDS_LIVE_DURATION_HOURS", "24")),
         ip_mic_00_modify=os.getenv("IPDS_IP_MIC_00_MODIFY", "00"),
-        log_level=os.getenv("IPDS_LOG_LEVEL", "DEBUG"),
+        # log_level=os.getenv("IPDS_LOG_LEVEL", "DEBUG"),
+        play_time_use_utc=os.getenv("IPDS_PLAY_TIME_USE_UTC", "1") == "1",
+        timing_offset=int(os.getenv("IPDS_TIMING_OFFSET", "0")),
+        # time_sync_interval=int(os.getenv("IPDS_TIME_SYNC_INTERVAL", "60")),
     )

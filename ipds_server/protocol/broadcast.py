@@ -96,7 +96,9 @@ def build_broadcast_start(
     sign_flag: int = 0,
     sm2_private_key: str = "",
 ) -> bytes:
-    ebm_bytes = encode_bcd(data.ebm_id.ljust(30, "0")[:30]) or b"\x00" * 15
+    from protocol.ip_phone import to_message_code30
+    ebm_30 = to_message_code30(data.ebm_id) if len(data.ebm_id) == 35 else data.ebm_id
+    ebm_bytes = encode_bcd(ebm_30.ljust(30, "0")[:30]) or b"\x00" * 15
 
     event_type_str = str(data.event_type or "11111")
     event_type_bytes = event_type_str.encode("ascii")[:5].ljust(5, b"0")
@@ -169,7 +171,9 @@ def build_broadcast_stop(
     sign_flag: int = 0,
     sm2_private_key: str = "",
 ) -> bytes:
-    ebm_bytes = encode_bcd(ebm_id.ljust(30, "0")[:30]) or b"\x00" * 15
+    from protocol.ip_phone import to_message_code30
+    ebm_30 = to_message_code30(ebm_id) if len(ebm_id) == 35 else ebm_id
+    ebm_bytes = encode_bcd(ebm_30.ljust(30, "0")[:30]) or b"\x00" * 15
 
     header = PacketHeader(
         session_id=session_id,

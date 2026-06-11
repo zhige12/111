@@ -75,20 +75,13 @@ _ebm_seq_date: str = ""            # 上次生成时的日期 (YYYYMMDD)
 
 
 def _build_source_object_code(target_code: str) -> str:
-    """根据终端目标编码构造源对象编码。
+    """根据终端目标编码构造源对象编码 (18位)。
 
-    结构 (18位): 资源类型码(2位, "06") + 资源子类型码(2位, "12")
-                 + 地区编码(13位, 取目标编码前13位) + 扩展码(2位, "01") = 18位
-
-    Args:
-        target_code: 终端逻辑地址 (18位BCD编码, 9字节)
-
-    Returns:
-        18位源对象编码
+    Fallback: 直接使用 target_code (18位逻辑地址)。
     """
-    # 取目标编码的前13位作为地区编码
-    regional = target_code[:13] if len(target_code) >= 13 else target_code.ljust(13, "0")
-    return f"0612{regional}01"
+    if len(target_code) == 18:
+        return target_code
+    return target_code.ljust(18, "0")[:18]
 
 
 def _generate_ebm_id(platform_id: str = "000000000000000001") -> str:

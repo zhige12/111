@@ -85,22 +85,20 @@ class Dispatcher:
             logger.warning(f"Unknown business type: 0x{biz:02X}")
             await self._send_error_response(connection, ErrorCode.UNKNOWN_CMD, f"未知业务类型 0x{biz:02X}")
 
-    async def dispatch_ip_phone(self, connection, ip_phone_data: dict):
+    async def dispatch_ip_phone(self, connection, ip_phone_data: dict, raw_hex: str = ""):
         """Dispatch an IP Phone packet to the registered handler.
 
         Args:
             connection: The Connection object.
             ip_phone_data: Dict with keys 'header' and 'data' from parse_ip_phone_packet.
+            raw_hex: Hex string of the raw packet bytes.
         """
-        # Update connection heartbeat
         connection.mark_heartbeat()
 
-        # Log the IP Phone packet
         ip_hdr = ip_phone_data.get("header")
         ip_data = ip_phone_data.get("data")
-        self._log_ip_phone(connection, ip_hdr, ip_data)
+        self._log_ip_phone(connection, ip_hdr, ip_data, raw_hex)
 
-        # Route to IP Phone handler if registered
         if "ip_phone" in self._handlers:
             try:
                 await self._handlers["ip_phone"](connection, ip_phone_data)
@@ -217,21 +215,62 @@ class Dispatcher:
             return [Dispatcher._json_safe(v) for v in obj]
         return obj
 
-    def _log_ip_phone(self, connection, ip_hdr, ip_data):
-        """Log IP Phone packet info."""
+    def _log_ip_phone(self, connection, ip_hdr, ip_data, raw_hex: str = ""):
+        """Log IP Phone packet info and store in packet details."""
+        addr = connection.physical_addr or str(connection.remote_addr)
+        ebm_id = ip_data.ebm_id if ip_data else "N/A"
+
         entry = {
             "time": time.time(),
-            "addr": connection.physical_addr or str(connection.remote_addr),
+            "addr": addr,
             "type": "IP_PHONE",
             "biz": f"IP话筒 (0x{IP_PHONE_HEAD:02X})",
-            "source": ip_data.ebm_id if ip_data else "N/A",
+            "source": ebm_id,
         }
         self._log_buffer.append(entry)
         if len(self._log_buffer) > self._max_log:
             self._log_buffer = self._log_buffer[-self._max_log:]
 
+        power_switch_name = {0x01: "开播", 0x02: "停播"}.get(
+            ip_data.power_switch if ip_data else 0, f"未知({ip_data.power_switch})" if ip_data else "N/A"
+        )
+
+        parsed_fields = []
+        if ip_data:
+            parsed_fields = [
+                {"name": "source_logic", "display": ip_data.source_logic or ""},
+                {"name": "ebm_id", "display": ip_data.ebm_id or ""},
+                {"name": "power_switch", "display": f"{ip_data.power_switch} ({power_switch_name})"},
+                {"name": "ebm_class", "display": str(ip_data.ebm_class)},
+                {"name": "ebm_type", "display": ip_data.ebm_type or ""},
+                {"name": "ebm_level", "display": str(ip_data.ebm_level)},
+                {"name": "volume", "display": str(ip_data.volume)},
+                {"name": "resource_codes", "display": ", ".join(ip_data.resource_codes or [])},
+            ]
+        if ip_hdr:
+            parsed_fields.insert(0, {"name": "version", "display": str(ip_hdr.version)})
+            parsed_fields.insert(1, {"name": "protocol_type", "display": str(ip_hdr.protocol_type)})
+
+        detail_entry = {
+            "time": time.time(),
+            "time_str": time.strftime("%H:%M:%S", time.localtime()),
+            "addr": addr,
+            "type": "IP_PHONE",
+            "biz": f"0x{IP_PHONE_HEAD:02X}",
+            "biz_name": "IP话筒",
+            "source": ebm_id,
+            "is_ip_phone": True,
+            "full_hex": raw_hex,
+            "parsed_fields": parsed_fields,
+            "parsed_data": {},
+            "parsed_display": {},
+        }
+        self._packet_details.append(detail_entry)
+        if len(self._packet_details) > self._max_details:
+            self._packet_details = self._packet_details[-self._max_details:]
+
         logger.info(
-            f"[{entry['addr']}] 🎤 IP话筒 | ebm_id={entry['source']}"
+            f"[{addr}] IP话筒 | ebm_id={ebm_id} | {power_switch_name}"
         )
 
     def log_sent_packet(self, connection, raw_bytes: bytes):

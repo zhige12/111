@@ -11,7 +11,7 @@ from server.tcp_server import TCPServer
 from server.dispatcher import Dispatcher
 from web.api import create_app
 from protocol.constants import BusinessType, WorkStatus, ErrorCode
-from protocol.heartbeat import parse_heartbeat_data, build_heartbeat_response
+from protocol.heartbeat import parse_heartbeat_data, build_heartbeat_response, build_time_sync_packet
 from protocol.models import HeartbeatData
 from protocol.auth import parse_auth_request, build_auth_response
 from protocol.ip_phone import parse_ip_phone_packet, build_ip_phone_response
@@ -110,8 +110,27 @@ async def handle_heartbeat(conn, packet_data):
                 logger.debug(f"  JSON ext_data parse error: {e}")
 
     # Send heartbeat response with timestamp
-    response = build_heartbeat_response(conn.next_session_id())
+    cfg = conn._config
+    target_code = conn.logic_addr or body.source_code or ""
+    response = build_heartbeat_response(
+        conn.next_session_id(),
+        source_code=cfg.source_object_code,
+        target_code=target_code,
+        timing_offset=cfg.timing_offset,
+    )
     await conn.send_packet(response)
+
+    # Periodic time sync (every N heartbeats, reference: GxDevice.cs:1149)
+    count = conn.tick_heartbeat_count()
+    if count % cfg.time_sync_interval == 0:
+        time_sync = build_time_sync_packet(
+            conn.next_session_id(),
+            source_code=cfg.source_object_code,
+            target_code=target_code,
+            timing_offset=cfg.timing_offset,
+        )
+        await conn.send_packet(time_sync)
+        logger.debug(f"[{conn.physical_addr or conn.remote_addr}] Time sync (0x18) sent, heartbeat #{count}")
 
 
 async def handle_broadcast_start(conn, packet_data):

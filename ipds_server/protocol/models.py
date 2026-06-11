@@ -118,7 +118,7 @@ class IPPhoneHeader:
 class IPPhoneData:
     ebm_id: str = ""                       # 15B 消息编码 (BCD hex)
     source_logic: str = ""                 # 9B 源逻辑地址 (BCD hex, ebm_id前9字节重叠)
-    power_switch: int = 0                  # 1B 电源开关 (1=开播 2=停播)
+    power_switch: int = 0                  # 1B 设备状态 (1=开播 2=停播)
     ebm_class: int = 0                     # 1B 终端类别
     ebm_type: str = ""                     # 5B 终端类型 (ASCII)
     ebm_level: int = 0                     # 1B 终端级别

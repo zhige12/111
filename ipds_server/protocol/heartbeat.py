@@ -62,26 +62,66 @@ def parse_heartbeat_data(raw: bytes) -> ParseResult:
         return ParseResult(success=False, error=str(e), raw_bytes=raw)
 
 
-def build_heartbeat_response(session_id: int, timestamp: int | None = None, business_type: int = 0x10) -> bytes:
-    """Build heartbeat response (一般应答 with timestamp for time sync)."""
+def build_heartbeat_response(
+    session_id: int,
+    source_code: str = "061245000000000000",
+    target_code: str = "",
+    timestamp: int | None = None,
+    business_type: int = 0x10,
+    timing_offset: int = 0,
+) -> bytes:
+    """Build heartbeat response (一般应答 with timestamp for time sync).
+
+    Reference: GxDevice.cs HeartResPkt()
+    Packet type = 0x02 (RESPONSE).
+    Data area: [ResCode 1B][ResDescLen 2B][ResDesc 4B timestamp] = 7 bytes.
+    """
     if timestamp is None:
-        timestamp = now_utc()
+        timestamp = now_utc() + timing_offset * 3600
 
     header = PacketHeader(session_id=session_id, packet_type=PacketType.RESPONSE)
 
-    desc = "OK"
-    desc_bytes = desc.encode("gbk")
     data = bytearray()
-    data.append(0)
-    data.append(len(desc_bytes))
-    data.extend(desc_bytes)
-    data.extend(struct.pack(">I", timestamp))
+    data.append(0x00)                              # _ResCode
+    data.extend(struct.pack(">H", 4))              # _ResDescLen = 4
+    data.extend(struct.pack(">I", timestamp))      # _ResDesc = UTC timestamp
+
+    target_codes = [target_code] if target_code else []
+    target_count = 1 if target_code else 0
 
     body = PacketBody(
-        source_code="000000000000000000",
-        target_count=0,
+        source_code=source_code,
+        target_count=target_count,
+        target_codes=target_codes,
         business_type=business_type,
         data_length=len(data),
         data=bytes(data),
+    )
+    return build_packet(header, body)
+
+
+def build_time_sync_packet(
+    session_id: int,
+    source_code: str,
+    target_code: str,
+    timing_offset: int = 0,
+) -> bytes:
+    """Build standalone time sync packet (0x18).
+
+    Reference: GxDevice.cs TimeSync()
+    Packet type = 0x01 (REQUEST).
+    Data area: only 4B UTC timestamp (no ResCode/ResDescLen/ResDesc).
+    """
+    timestamp = now_utc() + timing_offset * 3600
+
+    header = PacketHeader(session_id=session_id, packet_type=PacketType.REQUEST)
+
+    body = PacketBody(
+        source_code=source_code,
+        target_count=1,
+        target_codes=[target_code],
+        business_type=0x18,
+        data_length=4,
+        data=struct.pack(">I", timestamp),
     )
     return build_packet(header, body)

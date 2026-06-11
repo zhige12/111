@@ -152,3 +152,45 @@ def build_ip_phone_response(back_code: int, back_data: bytes = b"") -> bytes:
 def is_ip_phone_packet(raw: bytes) -> bool:
     """Check if raw bytes start with IP Phone header (0x49)."""
     return len(raw) > 0 and raw[0] == IP_PHONE_HEAD
+
+
+def to_message_code35(ebm_id_30: str) -> str:
+    """Convert 30-digit BCD ebm_id to 35-digit MessageCode.
+
+    Reference: Ipds_net6 LogicAddrHelper.ToMessageCode35
+
+    Input (30 digits):
+      [0612][area 12][seq 2][date 12]
+      例: "061245130200100001202606101910"
+
+    Output (35 digits):
+      "6" + area(12) + "03140102" + seq(2) + date(12)
+      例: "64513020010000314010201202606101910"
+    """
+    if len(ebm_id_30) != 30:
+        return ebm_id_30
+    area = ebm_id_30[4:16]
+    seq = ebm_id_30[16:18]
+    date = ebm_id_30[18:30]
+    return f"6{area}03140102{seq}{date}"
+
+
+def to_message_code30(ebm_id_35: str) -> str:
+    """Convert 35-digit ebmId (from platform) to 30-digit MessageCode for TCP packet.
+
+    Reference: Ipds_net6 LogicAddrHelper.ToMessageCode30
+
+    Input (35 digits):
+      "6" + area(12) + "03140102" + seq(2) + date(12)
+      例: "64513020010000314010201201803098877"
+
+    Output (30 digits):
+      "0612" + area(12) + seq(2) + date(12)
+      例: "061245130200100001201803098877"
+    """
+    if len(ebm_id_35) != 35:
+        return ebm_id_35
+    area = ebm_id_35[1:13]
+    seq = ebm_id_35[21:23]
+    date = ebm_id_35[23:35]
+    return f"0612{area}{seq}{date}"

@@ -23,6 +23,7 @@ class BusinessType(IntEnum):
     FAULT_RECOVER = 0x13       # 终端故障与恢复
     PLAYBACK_RESULT = 0x15     # 终端上报播发结果
     CERT_AUTH = 0x17           # 证书授权
+    TIME_SYNC = 0x18           # 时间同步
     PLAYBACK_QUERY = 0x20      # 播发记录查询
     AUTH = 0x30                # 身份认证
 

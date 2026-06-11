@@ -172,7 +172,16 @@
                 <div class="panel">
                     <h2 style="display:flex;align-items:center;gap:8px;">📋 实时日志
                         <span id="log-filter-hint" style="font-size:0.7em;color:#64748b;font-weight:normal;"></span>
-                        <select id="log-limit" style="margin-left:auto;background:#0f172a;border:1px solid #334155;border-radius:3px;color:#e2e8f0;font-size:0.8em;padding:2px 6px;">
+                        <select id="log-biz-filter" style="margin-left:auto;background:#0f172a;border:1px solid #334155;border-radius:3px;color:#e2e8f0;font-size:0.8em;padding:2px 6px;">
+                            <option value="">全部类型</option>
+                            <option value="0x10">心跳 (0x10)</option>
+                            <option value="0x01">开始播发 (0x01)</option>
+                            <option value="0x02">停止播发 (0x02)</option>
+                            <option value="0x18">时间同步 (0x18)</option>
+                            <option value="0x30">身份认证 (0x30)</option>
+                            <option value="0x49">IP话筒 (0x49)</option>
+                        </select>
+                        <select id="log-limit" style="background:#0f172a;border:1px solid #334155;border-radius:3px;color:#e2e8f0;font-size:0.8em;padding:2px 6px;">
                             <option value="30" selected>30条</option>
                             <option value="50">50条</option>
                             <option value="100">100条</option>
@@ -272,7 +281,11 @@
         }
 
         function getFilteredLogs() {
-            return selectedAddr ? allLogs.filter(l => (l.addr || '').includes(selectedAddr)) : allLogs;
+            let logs = allLogs;
+            if (selectedAddr) logs = logs.filter(l => (l.addr || '').includes(selectedAddr));
+            const bizFilter = document.getElementById('log-biz-filter').value;
+            if (bizFilter) logs = logs.filter(l => (l.biz || '').includes(bizFilter));
+            return logs;
         }
 
         function renderLogs() {
@@ -318,10 +331,29 @@
             const log = logs[idx];
             if (!log) return;
 
-            // Find matching packet by time proximity + address
+            // IP_PHONE log: find closest ip_phone packet directly
+            const isIPPhoneLog = (log.type === 'IP_PHONE' || (log.biz || '').includes('0x49') || (log.biz || '').includes('IP话筒'));
+            if (isIPPhoneLog) {
+                let best = null, bestDist = Infinity;
+                for (const p of allPackets) {
+                    if (p.is_ip_phone) {
+                        const dist = Math.abs(p.time - log.time);
+                        if (dist < bestDist) { bestDist = dist; best = p; }
+                    }
+                }
+                if (best && best.full_hex) {
+                    showIPPhoneDetail(best);
+                } else {
+                    showLogDetail(log);
+                }
+                return;
+            }
+
+            // Standard packets: find matching packet by time proximity + address
             let best = null;
             let bestDist = Infinity;
             for (const p of allPackets) {
+                if (p.is_ip_phone) continue;
                 const pa = p.addr || p.source || '';
                 const la = log.addr || '';
                 if (pa === la || la.includes(pa) || pa.includes(la)) {
@@ -332,13 +364,18 @@
             // Fallback: closest by time regardless of addr
             if (!best) {
                 for (const p of allPackets) {
+                    if (p.is_ip_phone) continue;
                     const dist = Math.abs(p.time - log.time);
                     if (dist < bestDist) { bestDist = dist; best = p; }
                 }
             }
 
-            if (best && best.full_hex) {
-                showPacketDetail(best);
+            if (best) {
+                if (best.full_hex) {
+                    showPacketDetail(best);
+                } else {
+                    showLogDetail(log);
+                }
             } else {
                 showLogDetail(log);
             }
@@ -355,6 +392,130 @@
                     业务: ${escapeHtml(log.biz || '-')}<br>
                     详情: ${escapeHtml(log.detail || '-')}
                 </div>`;
+        }
+
+        // ── IP Phone (0x49) packet detail ──────────────────
+        function showIPPhoneDetail(p) {
+            const hex = p.full_hex || '';
+            if (!hex) { showLogDetail(p); return; }
+            const bytes = hexToBytes(hex);
+            const rows = [];
+            let off = 0;
+
+            // 0x49 header (9 bytes)
+            if (bytes.length >= 1) {
+                const ok = bytes[0] === 0x49;
+                rows.push({o:0,l:1,n:'包头标记',v:'0x49',d:ok?'✅ IP话筒/适配器':'❌ 应为0x49'});
+            }
+            if (bytes.length >= 3) {
+                const ver = (bytes[1]<<8)|bytes[2];
+                rows.push({o:1,l:2,n:'协议版本',v:'0x'+ver.toString(16).toUpperCase(),d:'V'+(ver>>8)+'.'+(ver&0xFF)});
+            }
+            if (bytes.length >= 4) {
+                const st = bytes[3];
+                const names = {0x04:'IP话筒直播'};
+                rows.push({o:3,l:1,n:'服务类型',v:'0x'+st.toString(16).padStart(2,'0').toUpperCase(),d:names[st]||'未知'});
+            }
+            if (bytes.length >= 5) {
+                rows.push({o:4,l:1,n:'平台类型',v:bytes[4].toString(),d:'0x'+bytes[4].toString(16).toUpperCase()});
+            }
+            if (bytes.length >= 9) {
+                const dl=(bytes[5]<<24)|(bytes[6]<<16)|(bytes[7]<<8)|bytes[8];
+                rows.push({o:5,l:4,n:'数据长度',v:dl.toString(),d:dl+'B'});
+            }
+            off = 9;
+
+            // cmd_data fields
+            if (bytes.length >= off+9) {
+                rows.push({o:off,l:9,n:'源逻辑地址 (BCD)',v:dBCD(bytes,off,9),d:'18位BCD'}); 
+                off+=9;
+            }
+            // ebm_id overlaps first 15B of cmd_data, but source_logic is first 9B
+            if (bytes.length >= 9+15) {
+                rows.push({o:9,l:15,n:'EBM ID (BCD)',v:dBCD(bytes,9,15),d:'30位BCD'});
+            }
+            if (bytes.length >= off+6) { // already at 9, ebm_id is 9..24, power_switch at 24
+                // skip to power_switch at cmd_data offset 15 = absolute 24
+            }
+            off = 9 + 15; // = 24
+            if (bytes.length >= off+1) {
+                const ps = bytes[off];
+                const psn = {1:'开播',2:'停播'};
+                rows.push({o:off,l:1,n:'设备状态',v:ps.toString(),d:psn[ps]||'未知'}); off+=1;
+            }
+            if (bytes.length >= off+1) {
+                const cls = bytes[off];
+                const cn = {4:'应急广播',5:'日常广播'};
+                rows.push({o:off,l:1,n:'广播类别',v:cls.toString(),d:cn[cls]||'未知'}); off+=1;
+            }
+            if (bytes.length >= off+5) {
+                const et = [];
+                for(let i=off;i<off+5;i++) et.push(String.fromCharCode(bytes[i]));
+                rows.push({o:off,l:5,n:'事件类型',v:et.join(''),d:'ASCII'}); off+=5;
+            }
+            if (bytes.length >= off+1) {
+                const lv = bytes[off];
+                const ln = {0:'缺省',1:'特别重大',2:'重大',3:'较大',4:'一般'};
+                rows.push({o:off,l:1,n:'事件级别',v:lv.toString(),d:ln[lv]||'未知'}); off+=1;
+            }
+            if (bytes.length >= off+4) {
+                const st=(bytes[off]<<24)|(bytes[off+1]<<16)|(bytes[off+2]<<8)|bytes[off+3];
+                rows.push({o:off,l:4,n:'开始时间',v:st.toString(),d:st>0?new Date(st*1000).toLocaleString():'-'}); off+=4;
+            }
+            if (bytes.length >= off+4) {
+                const et=(bytes[off]<<24)|(bytes[off+1]<<16)|(bytes[off+2]<<8)|bytes[off+3];
+                rows.push({o:off,l:4,n:'结束时间',v:et.toString(),d:et>0?new Date(et*1000).toLocaleString():'-'}); off+=4;
+            }
+            if (bytes.length >= off+1) {
+                rows.push({o:off,l:1,n:'音量',v:bytes[off].toString(),d:bytes[off]+'%'}); off+=1;
+            }
+            if (bytes.length >= off+1) {
+                rows.push({o:off,l:1,n:'资源编码类型',v:bytes[off].toString(),d:''}); off+=1;
+            }
+            let rcn = 0;
+            if (bytes.length >= off+1) {
+                rcn = bytes[off];
+                rows.push({o:off,l:1,n:'资源编码数量',v:rcn.toString(),d:rcn+'个'}); off+=1;
+            }
+            if (bytes.length >= off+1) {
+                const rcl = bytes[off];
+                rows.push({o:off,l:1,n:'资源编码长度',v:rcl.toString(),d:rcl+'B'}); off+=1;
+                for(let i=0; i<rcn && bytes.length>=off+rcl; i++){
+                    const rc = dBCD(bytes,off,rcl);
+                    rows.push({o:off,l:rcl,n:'资源编码['+i+']',v:rc,d:'BCD'});
+                    off+=rcl;
+                }
+            }
+
+            // Remaining bytes
+            if (off < bytes.length) {
+                const rem = bytes.length - off;
+                rows.push({o:off,l:rem,n:'剩余数据',v:fH(bytes,off,rem),d:rem+'B'});
+            }
+
+            // Render table
+            let h = '<div style="color:#22d3ee;font-size:0.9em;margin-bottom:8px;font-weight:600;">🎤 IP话筒/适配器 (0x49)</div>';
+            h += buildFieldTable(rows, bytes);
+            h += '<div style="margin-top:10px;"><span style="color:#94a3b8;font-size:0.78em;">完整数据包:</span><div class="detail-hex">'+fmtDump(bytes)+'</div></div>';
+
+            document.getElementById('packet-detail').innerHTML = h;
+        }
+
+        function buildFieldTable(rows, bytes) {
+            let h='<table style="width:100%;table-layout:fixed;font-size:0.82em;"><thead><tr>'+
+                '<th style="width:48px;">偏移</th><th style="width:36px;">长</th>'+
+                '<th style="width:18%;">字段</th><th style="width:18%;">值</th><th style="width:18%;">说明</th><th>Hex</th></tr></thead><tbody>';
+            for(const r of rows){
+                const hexCell = r.hex !== undefined ? r.hex : fH(bytes,r.o,r.l);
+                h+='<tr><td style="color:#64748b;text-align:center;">'+r.o+'</td>'+
+                    '<td style="color:#64748b;text-align:center;">'+r.l+'</td>'+
+                    '<td style="color:#94a3b8;">'+r.n+'</td>'+
+                    '<td style="color:#fbbf24;font-weight:500;word-break:break-all;">'+escapeHtml(r.v)+'</td>'+
+                    '<td style="word-break:break-all;">'+escapeHtml(r.d)+'</td>'+
+                    '<td style="font-family:monospace;color:#7dd3fc;word-break:break-all;font-size:0.85em;">'+hexCell+'</td></tr>';
+            }
+            h+='</tbody></table>';
+            return h;
         }
 
         // ── Packet detail table ─────────────────────────────
@@ -420,19 +581,7 @@
             }
 
             // Render main table
-            let h='<table style="width:100%;table-layout:fixed;font-size:0.82em;"><thead><tr>'+
-                '<th style="width:48px;">偏移</th><th style="width:36px;">长</th>'+
-                '<th style="width:18%;">字段</th><th style="width:18%;">值</th><th style="width:18%;">说明</th><th>Hex</th></tr></thead><tbody>';
-            for(const r of rows){
-                const hexCell = r.hex !== undefined ? r.hex : fH(bytes,r.o,r.l);
-                h+='<tr><td style="color:#64748b;text-align:center;">'+r.o+'</td>'+
-                    '<td style="color:#64748b;text-align:center;">'+r.l+'</td>'+
-                    '<td style="color:#94a3b8;">'+r.n+'</td>'+
-                    '<td style="color:#fbbf24;font-weight:500;word-break:break-all;">'+escapeHtml(r.v)+'</td>'+
-                    '<td style="word-break:break-all;">'+escapeHtml(r.d)+'</td>'+
-                    '<td style="font-family:monospace;color:#7dd3fc;word-break:break-all;font-size:0.85em;">'+hexCell+'</td></tr>';
-            }
-            h+='</tbody></table>';
+            let h = buildFieldTable(rows, bytes);
 
             // Business data hex dump (for non-heartbeat)
             if (biz !== 0x10 && bytes.length > off) {
@@ -567,8 +716,9 @@
         setInterval(refreshStats, 5000);
         setInterval(fetchData, 2000);
 
-        // ── Log limit dropdown ──────────────────────────────
+        // ── Log limit / biz filter dropdowns ──────────────────
         document.getElementById('log-limit').addEventListener('change', () => renderLogs());
+        document.getElementById('log-biz-filter').addEventListener('change', () => { selectedLogIdx = -1; renderLogs(); });
 
         // ── Column resize handles ───────────────────────────
         function initResize(handleId, leftId, rightId) {

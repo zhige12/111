@@ -21,6 +21,7 @@ class Connection:
         self.connect_time = time.time()
         self.last_heartbeat = time.time()
         self.session_id_counter = 0
+        self._heartbeat_count: int = 0
         self.physical_addr: Optional[str] = None
         self.logic_addr: Optional[str] = None
         self.work_status: int = 0
@@ -32,27 +33,27 @@ class Connection:
         self.read_buffer = PacketBuffer()
         self._config = config
         self._closed = False
+        self._send_lock = asyncio.Lock()
         self.on_send_packet = None  # Optional callback(raw_bytes: bytes)
 
     async def send_packet(self, data: bytes):
-        """Send raw bytes to the client."""
+        """Send raw bytes to the client (serialized via lock)."""
         if self._closed:
             logger.warning(f"[{self.remote_addr}] Attempted to send on closed connection")
             return
-        try:
-            self.writer.write(data)
-            await self.writer.drain()
-            logger.debug(f"[{self.remote_addr}] Sent {len(data)} bytes")
-            logger.debug(f"[{self.remote_addr}] Sent {len(data)} bytes")
-            # Notify dispatcher for logging
-            if self.on_send_packet:
-                try:
-                    self.on_send_packet(self, data)
-                except Exception:
-                    pass
-        except Exception as e:
-            logger.error(f"[{self.remote_addr}] Send failed: {e}")
-            await self.close()
+        async with self._send_lock:
+            try:
+                self.writer.write(data)
+                await self.writer.drain()
+                logger.debug(f"[{self.remote_addr}] Sent {len(data)} bytes")
+                if self.on_send_packet:
+                    try:
+                        self.on_send_packet(self, data)
+                    except Exception:
+                        pass
+            except Exception as e:
+                logger.error(f"[{self.remote_addr}] Send failed: {e}")
+                await self.close()
 
     async def send_response(self, header: PacketHeader, body: PacketBody, verify_data: Optional[VerifyData] = None):
         """Build and send a response packet."""
@@ -65,6 +66,15 @@ class Connection:
         """Generate an incrementing session ID (1-65535)."""
         self.session_id_counter = (self.session_id_counter % 65535) + 1
         return self.session_id_counter
+
+    def tick_heartbeat_count(self) -> int:
+        """Return current heartbeat count then increment (starts at 0).
+        
+        Reference: GxDevice.cs cnt=0, check cnt%60 then cnt++.
+        """
+        count = self._heartbeat_count
+        self._heartbeat_count += 1
+        return count
 
     def is_alive(self) -> bool:
         """Check if connection is still alive based on heartbeat timeout."""

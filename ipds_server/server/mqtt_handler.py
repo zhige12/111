@@ -335,47 +335,85 @@ class MqttHandler:
 
     # ── Upstream: terminal status reporting ──────────────────────
 
+    async def publish_term_offline(self):
+        """On startup, report all previously known terminals as offline.
+
+        Reads from persisted terminals.json and publishes State=2 for each.
+        Reference: DeviceFactory.PublishTermOffline()
+        """
+        from utils.terminal_store import load_terminals
+
+        terminals = load_terminals()
+        if not terminals:
+            logger.info("MQTT upstream: no cached terminals, skip offline report")
+            return
+
+        terminal_list = [{"PhyAddr": t, "State": 2} for t in terminals]
+
+        guid = str(uuid.uuid4())
+        topic = MqttClient.build_topic("ebs", "dev2plat", "0xfefd", "99", guid)
+        self.mqtt_client.publish(topic, {"TerminalLst": terminal_list})
+        logger.info(f"MQTT upstream: startup offline report, {len(terminal_list)} terminals")
+
     async def publish_terminal_list(self):
         """Publish aggregated terminal status list to platform.
 
         Called every 60 seconds by the periodic task in main.py.
-        Reference: DeviceFactory.PublishTerminalList()
+        Also persists offline device list to terminals.json for next startup.
+        Reference: DeviceFactory.PublishTerminalList() + UpdateTerminalList()
         """
-        connections = self.tcp_server.connections
-        if not connections:
-            return
+        from utils.terminal_store import save_terminals
 
-        outline_offset = self.config.heartbeat_timeout
-        discard_time = outline_offset * 3
+        connections = self.tcp_server.connections
+        offline_devices = self.tcp_server._offline_devices
+        outline_offset = self.config.outline_offset
         now = time.time()
 
         terminal_list = []
+        offline_phys = []
+        active_phys = set()
+
         for conn in connections.values():
             elapsed = now - conn.last_heartbeat
-            if elapsed > discard_time:
-                continue
-
             state = 2 if elapsed > outline_offset else 1
+            phy = conn.physical_addr or ""
 
             terminal_list.append({
-                "PhyAddr": conn.physical_addr or "",
+                "PhyAddr": phy,
                 "LogicAddr": conn.logic_addr or "",
                 "terminalHost": conn.remote_ip,
                 "NetworkMode": conn.network_mode,
                 "BackMode": conn.back_mode,
                 "State": state,
             })
+            active_phys.add(phy)
 
-        if not terminal_list:
-            return
+            if state == 2 and phy:
+                offline_phys.append(phy)
 
-        guid = str(uuid.uuid4())
-        topic = MqttClient.build_topic("ebs", "dev2plat", "0xfefd", "99", guid)
-        self.mqtt_client.publish(topic, {"TerminalLst": terminal_list})
+        for phy, info in offline_devices.items():
+            if phy in active_phys:
+                continue
+            terminal_list.append({
+                "PhyAddr": phy,
+                "LogicAddr": info.get("LogicAddr", ""),
+                "terminalHost": info.get("terminalHost", ""),
+                "NetworkMode": info.get("NetworkMode", 0),
+                "BackMode": info.get("BackMode", 0),
+                "State": 2,
+            })
+            offline_phys.append(phy)
 
-        online = sum(1 for t in terminal_list if t["State"] == 1)
-        offline = len(terminal_list) - online
-        logger.info(f"MQTT upstream: terminal status reported, online={online}, offline={offline}, total={len(terminal_list)}")
+        if terminal_list:
+            guid = str(uuid.uuid4())
+            topic = MqttClient.build_topic("ebs", "dev2plat", "0xfefd", "99", guid)
+            self.mqtt_client.publish(topic, {"TerminalLst": terminal_list})
+
+            online = sum(1 for t in terminal_list if t["State"] == 1)
+            offline = len(terminal_list) - online
+            logger.info(f"MQTT upstream: terminal status reported, online={online}, offline={offline}, total={len(terminal_list)}")
+
+        save_terminals(offline_phys)
 
     # ── Upstream: param query response ───────────────────────────
 

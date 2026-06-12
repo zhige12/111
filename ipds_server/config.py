@@ -85,6 +85,14 @@ class ServerConfig:
     # Reference: GxDevice.cs line 1149 — if ((cnt % 60) == 0) TimeSync()
     time_sync_interval: int = 60
 
+    # Offline detection: seconds without heartbeat before device is considered offline
+    # Reference: App.config OutlineOffset default 120
+    outline_offset: int = 120
+
+    # Max TCP connections
+    # Reference: DeviceFactory.cs MaxConnectCount = 30000
+    max_connections: int = 30000
+
 
 def load_config() -> ServerConfig:
     """Load configuration from environment variables or defaults."""
@@ -115,4 +123,6 @@ def load_config() -> ServerConfig:
         play_time_use_utc=os.getenv("IPDS_PLAY_TIME_USE_UTC", "1") == "1",
         timing_offset=int(os.getenv("IPDS_TIMING_OFFSET", "0")),
         # time_sync_interval=int(os.getenv("IPDS_TIME_SYNC_INTERVAL", "60")),
+        outline_offset=int(os.getenv("IPDS_OUTLINE_OFFSET", "120")),
+        max_connections=int(os.getenv("IPDS_MAX_CONNECTIONS", "30000")),
     )

@@ -60,8 +60,14 @@ class Dispatcher:
         # Update connection heartbeat on any received packet
         connection.mark_heartbeat()
 
-        # Migrate connection key from temp (ip,port) to physical_addr
-        if body.source_code and body.source_code != connection.physical_addr:
+        # Update logic_addr from body.source_code if not yet set
+        if body.source_code and not connection.logic_addr:
+            connection.logic_addr = body.source_code
+            if self.tcp_server:
+                self.tcp_server.register_physical_addr(connection, body.source_code)
+
+        # If physical_addr still unknown, use source_code as connection key
+        if body.source_code and not connection.physical_addr:
             connection.physical_addr = body.source_code
             if self.tcp_server:
                 self.tcp_server.register_physical_addr(connection, body.source_code)
@@ -134,7 +140,8 @@ class Dispatcher:
     def _log_packet(self, connection, header: PacketHeader, body: PacketBody, raw_hex: str = ""):
         """Log received packet, parse business data via template, store in buffer."""
         biz_name = self._biz_name(body.business_type)
-        addr = connection.physical_addr or str(connection.remote_addr)
+        addr = connection.physical_addr or connection.logic_addr or str(connection.remote_addr)
+        logic_addr = connection.logic_addr or body.source_code or ""
         ptype = "REQ" if header.packet_type == PacketType.REQUEST else "RES"
 
         # Parse business data using template
@@ -155,6 +162,7 @@ class Dispatcher:
         entry = {
             "time": time.time(),
             "addr": addr,
+            "logic_addr": logic_addr,
             "session": header.session_id,
             "type": ptype,
             "biz": f"0x{body.business_type:02X} ({biz_name})",
@@ -170,6 +178,7 @@ class Dispatcher:
             "time": time.time(),
             "time_str": time.strftime("%H:%M:%S", time.localtime()),
             "addr": addr,
+            "logic_addr": logic_addr,
             "session": header.session_id,
             "type": ptype,
             "biz": body.business_type,
@@ -289,7 +298,8 @@ class Dispatcher:
         body: PacketBody = body_result.data
 
         biz_name = self._biz_name(body.business_type)
-        addr = connection.physical_addr or str(connection.remote_addr)
+        addr = connection.physical_addr or connection.logic_addr or str(connection.remote_addr)
+        logic_addr = connection.logic_addr or (body.target_codes[0] if body.target_codes else "")
 
         # Parse business data using template (out direction)
         parsed_fields = []
@@ -309,6 +319,7 @@ class Dispatcher:
         entry = {
             "time": time.time(),
             "addr": addr,
+            "logic_addr": logic_addr,
             "session": header.session_id,
             "type": "SND",
             "biz": f"0x{body.business_type:02X} ({biz_name})",
@@ -325,6 +336,7 @@ class Dispatcher:
             "time": time.time(),
             "time_str": time.strftime("%H:%M:%S", time.localtime()),
             "addr": addr,
+            "logic_addr": logic_addr,
             "session": header.session_id,
             "type": "SND",
             "direction": "out",

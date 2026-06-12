@@ -282,7 +282,11 @@
 
         function getFilteredLogs() {
             let logs = allLogs;
-            if (selectedAddr) logs = logs.filter(l => (l.addr || '').includes(selectedAddr));
+            if (selectedAddr) logs = logs.filter(l => {
+                const a = l.addr || '';
+                const la = l.logic_addr || '';
+                return a.includes(selectedAddr) || la.includes(selectedAddr) || selectedAddr.includes(a) || selectedAddr.includes(la);
+            });
             const bizFilter = document.getElementById('log-biz-filter').value;
             if (bizFilter) logs = logs.filter(l => (l.biz || '').includes(bizFilter));
             return logs;
@@ -355,8 +359,13 @@
             for (const p of allPackets) {
                 if (p.is_ip_phone) continue;
                 const pa = p.addr || p.source || '';
+                const pla = p.logic_addr || '';
                 const la = log.addr || '';
-                if (pa === la || la.includes(pa) || pa.includes(la)) {
+                const lla = log.logic_addr || '';
+                const addrMatch = pa === la || la.includes(pa) || pa.includes(la)
+                    || pla === lla || lla.includes(pla) || pla.includes(lla)
+                    || pa === lla || pla === la;
+                if (addrMatch) {
                     const dist = Math.abs(p.time - log.time);
                     if (dist < bestDist) { bestDist = dist; best = p; }
                 }

@@ -1,68 +1,98 @@
-"""IPDS authentication protocol — encode/decode."""
+"""IPDS authentication protocol — encode/decode.
+
+Reference: DeviceFactory.cs ParseAuthPkt()
+Protocol tool: AuthParser.cs
+
+Auth request data layout (after body business data):
+  [9B source_code BCD][1B auth_type]
+  auth_type=1 (password): [1B user_len][user][1B pass_len][pass][1B phy_len][phy_addr]
+  auth_type=2 (cert):     [2B cert_len BE][cert][1B phy_len][phy_addr]
+  auth_type=3 (biometric):[2B bio_len BE][bio][1B phy_len][phy_addr]
+
+Auth response data layout (same as CommonResponseParser):
+  [1B ResCode][2B ResDescLen BE][ResDesc]
+  When ResDescLen >= 4: first 4 bytes = UTC timestamp, rest = optional text
+
+Reference: GxDevice.cs PostAuthPkt() lines 150-203
+"""
 
 import logging
 import struct
 
 from protocol.models import AuthRequestData, AuthResponseData, ParseResult
-from protocol.models import PacketHeader, PacketBody, GeneralResponseData
+from protocol.models import PacketHeader, PacketBody
 from protocol.constants import PacketType, BusinessType
 from protocol.packet import build_packet
 from utils.bcd import decode_bcd
+from utils.time_util import now_utc
 
 logger = logging.getLogger(__name__)
 
-# Auth request data layout:
-# [10B source_code (BCD)][1B auth_type][N bytes username][M bytes password][K bytes physical_code]
-# In practice: username and password are variable-length strings
 
 def parse_auth_request(raw: bytes) -> ParseResult:
     """Parse authentication request data bytes.
 
-    Layout: [10B source_code][1B auth_type][1B username_len][username]
-            [1B password_len][password][1B physical_code_len][physical_code]
+    Handles auth_type 1 (password), 2 (certificate), 3 (biometric).
+    Reference: DeviceFactory.cs:779-812 ParseAuthPkt()
     """
     try:
-        if len(raw) < 13:  # 10 + 1 + 1 + 1 minimum
+        if len(raw) < 10:
             return ParseResult(success=False, error="Auth request data too short", raw_bytes=raw)
 
         offset = 0
 
-        # source_code: 10 bytes BCD
-        source_code = decode_bcd(raw[offset:offset + 10], 10)
-        offset += 10
+        # Source code: 9 bytes BCD → 18 digits
+        source_code = decode_bcd(raw[offset:offset + 9])
+        offset += 9
 
-        # auth_type: 1B
+        # Auth type: 1B
         auth_type = raw[offset]
         offset += 1
 
-        # username: [1B length][string]
-        if offset >= len(raw):
-            return ParseResult(success=False, error="Auth request truncated at username", raw_bytes=raw)
-        username_len = raw[offset]
-        offset += 1
-        if offset + username_len > len(raw):
-            return ParseResult(success=False, error="Auth request truncated at username data", raw_bytes=raw)
-        username = raw[offset:offset + username_len].decode("gbk", errors="replace")
-        offset += username_len
+        username = ""
+        password = ""
+        cert_data = b""
 
-        # password: [1B length][string]
-        if offset >= len(raw):
-            return ParseResult(success=False, error="Auth request truncated at password", raw_bytes=raw)
-        password_len = raw[offset]
-        offset += 1
-        if offset + password_len > len(raw):
-            return ParseResult(success=False, error="Auth request truncated at password data", raw_bytes=raw)
-        password = raw[offset:offset + password_len].decode("gbk", errors="replace")
-        offset += password_len
+        if auth_type == 1:
+            # Password auth: [1B user_len][user GBK][1B pass_len][pass GBK]
+            if offset >= len(raw):
+                return ParseResult(success=False, error="Auth truncated at username length", raw_bytes=raw)
+            user_len = raw[offset]; offset += 1
+            username = raw[offset:offset + user_len].decode("gbk", errors="replace")
+            offset += user_len
 
-        # physical_code: [1B length][string] (optional)
+            if offset >= len(raw):
+                return ParseResult(success=False, error="Auth truncated at password length", raw_bytes=raw)
+            pass_len = raw[offset]; offset += 1
+            password = raw[offset:offset + pass_len].decode("gbk", errors="replace")
+            offset += pass_len
+
+        elif auth_type == 2:
+            # Certificate auth: [2B cert_len BE][cert data]
+            if offset + 2 > len(raw):
+                return ParseResult(success=False, error="Auth truncated at cert length", raw_bytes=raw)
+            cert_len = struct.unpack_from(">H", raw, offset)[0]; offset += 2
+            cert_data = raw[offset:offset + cert_len]
+            offset += cert_len
+
+        elif auth_type == 3:
+            # Biometric auth: [2B bio_len BE][bio data]
+            if offset + 2 > len(raw):
+                return ParseResult(success=False, error="Auth truncated at bio length", raw_bytes=raw)
+            bio_len = struct.unpack_from(">H", raw, offset)[0]; offset += 2
+            cert_data = raw[offset:offset + bio_len]
+            offset += bio_len
+
+        else:
+            logger.warning(f"Unknown auth_type={auth_type}, skipping credential data")
+
+        # Physical address: [1B phy_len][phy_addr BCD]
         physical_code = ""
         if offset < len(raw):
-            phys_code_len = raw[offset]
-            offset += 1
-            if offset + phys_code_len <= len(raw):
-                physical_code = raw[offset:offset + phys_code_len].decode("gbk", errors="replace")
-                offset += phys_code_len
+            phy_len = raw[offset]; offset += 1
+            if phy_len > 0 and offset + phy_len <= len(raw):
+                physical_code = decode_bcd(raw[offset:offset + phy_len])
+                offset += phy_len
 
         data = AuthRequestData(
             source_code=source_code,
@@ -78,33 +108,43 @@ def parse_auth_request(raw: bytes) -> ParseResult:
         return ParseResult(success=False, error=str(e), raw_bytes=raw)
 
 
-def build_auth_response(session_id: int, success: bool, desc: str = "") -> bytes:
-    """Build an authentication response packet.
+def build_auth_response(
+    session_id: int,
+    success: bool,
+    source_code: str = "061245000000000000",
+    target_code: str = "",
+    timing_offset: int = 0,
+    sign_flag: int = 0,
+    sm2_private_key: str = "",
+) -> bytes:
+    """Build authentication response packet.
 
-    Args:
-        session_id: Session ID for the response header.
-        success: Whether authentication succeeded.
-        desc: Description text (optional).
-
-    Returns:
-        Complete packet bytes.
+    Reference: GxDevice.cs PostAuthPkt() lines 150-203
+    Data area: [ResCode 1B][ResDescLen 2B=0x0004][ResDesc 4B=UTC timestamp]
+    Same format as heartbeat response.
     """
-    result_code = 0 if success else 51  # 0=success, 51=auth fail
-    if not desc:
-        desc = "认证成功" if success else "用户名或密码错误"
+    result_code = 0 if success else 51
 
-    desc_bytes = desc.encode("gbk", errors="replace")
+    timestamp = now_utc() + timing_offset * 3600
+
     data = bytearray()
-    data.append(result_code & 0xFF)           # 1B result_code
-    data.append(len(desc_bytes) & 0xFF)       # 1B desc_length
-    data.extend(desc_bytes)                    # N bytes desc
+    data.append(result_code & 0xFF)           # ResCode
+    data.extend(struct.pack(">H", 4))         # ResDescLen = 4
+    data.extend(struct.pack(">I", timestamp)) # ResDesc = UTC timestamp
 
     header = PacketHeader(
         session_id=session_id,
         packet_type=PacketType.RESPONSE,
+        sign_flag=sign_flag,
     )
+
+    target_codes = [target_code] if target_code else []
+    target_count = 1 if target_code else 0
+
     body = PacketBody(
-        source_code="0000000000",
+        source_code=source_code,
+        target_count=target_count,
+        target_codes=target_codes,
         business_type=BusinessType.AUTH,
         data_length=len(data),
         data=bytes(data),
@@ -113,19 +153,30 @@ def build_auth_response(session_id: int, success: bool, desc: str = "") -> bytes
 
 
 def parse_auth_response(raw: bytes) -> ParseResult:
-    """Parse authentication response data bytes."""
+    """Parse authentication response data bytes.
+
+    Format: [1B ResCode][2B ResDescLen BE][ResDesc]
+    When ResDescLen >= 4: first 4 bytes = UTC timestamp.
+    """
     try:
-        if len(raw) < 2:
+        if len(raw) < 3:
             return ParseResult(success=False, error="Auth response too short", raw_bytes=raw)
 
         offset = 0
         result_code = raw[offset]; offset += 1
-        desc_length = raw[offset]; offset += 1
+        desc_length = struct.unpack_from(">H", raw, offset)[0]; offset += 2
 
-        if offset + desc_length > len(raw):
-            return ParseResult(success=False, error="Auth response truncated", raw_bytes=raw)
-
-        result_desc = raw[offset:offset + desc_length].decode("gbk", errors="replace")
+        result_desc = ""
+        if offset + desc_length <= len(raw) and desc_length >= 4:
+            # First 4 bytes = timestamp, rest = optional text
+            timestamp = struct.unpack_from(">I", raw, offset)[0]
+            text_len = desc_length - 4
+            if text_len > 0:
+                result_desc = raw[offset + 4:offset + desc_length].decode("gbk", errors="replace")
+            else:
+                result_desc = ""
+        elif offset + desc_length <= len(raw) and desc_length > 0:
+            result_desc = raw[offset:offset + desc_length].decode("gbk", errors="replace")
 
         data = AuthResponseData(
             result_code=result_code,

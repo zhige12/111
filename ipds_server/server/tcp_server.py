@@ -20,7 +20,8 @@ class TCPServer:
         self.config = config
         self.dispatcher = dispatcher
         dispatcher.tcp_server = self
-        self.connections: dict[str, Connection] = {}  # key = physical_addr
+        self.connections: dict[str, Connection] = {}
+        self._offline_devices: dict[str, dict] = {}
         self._server: Optional[asyncio.Server] = None
         self._cleanup_task: Optional[asyncio.Task] = None
         self._stats = {
@@ -48,6 +49,17 @@ class TCPServer:
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """Handle a new client connection."""
         remote = writer.get_extra_info("peername")
+
+        # Max connection check
+        if len(self.connections) >= self.config.max_connections:
+            logger.warning(f"[{remote}] Rejected: max connections ({self.config.max_connections}) reached")
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+
         logger.info(f"[{remote}] New connection")
 
         conn = Connection(reader, writer, self.config)
@@ -125,7 +137,6 @@ class TCPServer:
             if c is conn:
                 old_key = key
             elif c.physical_addr == physical_addr:
-                # Same terminal, older connection — kick it
                 logger.info(f"[{physical_addr}] Replacing stale connection (old key={key})")
                 self.connections.pop(key, None)
                 asyncio.ensure_future(c.close())
@@ -134,6 +145,7 @@ class TCPServer:
             self.connections.pop(old_key, None)
 
         self.connections[physical_addr] = conn
+        self._offline_devices.pop(physical_addr, None)
 
     def get_connection(self, physical_addr: str):
         """Get a connection by physical address or remote address."""
@@ -173,16 +185,54 @@ class TCPServer:
         return [conn.to_dict() for conn in self.connections.values()]
 
     def cleanup_dead_connections(self):
-        """Remove connections that have exceeded heartbeat timeout."""
+        """Two-tier cleanup of stale connections.
+
+        Reference: DeviceFactory.cs ClearInvalidLink()
+          - 1x outline_offset: close socket, move to _offline_devices
+          - 3x outline_offset: already in _offline_devices from 1x pass
+
+        _offline_devices mirrors the original Devices dict behaviour:
+        devices stay here for up to 3x outline_offset so that
+        publish_terminal_list can still see and report them.
+
+        Returns:
+            List of removed connection keys.
+        """
+        outline_offset = self.config.outline_offset
+        discard_time = outline_offset * 3
+        now = time.time()
         dead = []
+
         for key, conn in list(self.connections.items()):
-            if not conn.is_alive():
+            elapsed = now - conn.last_heartbeat
+            if elapsed > discard_time:
+                dead.append(key)
+            elif elapsed > outline_offset:
                 dead.append(key)
 
         for key in dead:
-            conn = self.connections.pop(key)
-            logger.warning(f"[{key}] Heartbeat timeout — marked offline")
-            # Connection will be closed by handle_client loop
+            conn = self.connections.pop(key, None)
+            if conn:
+                elapsed = now - conn.last_heartbeat
+                tier = "3x" if elapsed > self.config.outline_offset * 3 else "1x"
+                logger.warning(f"[{key}] Heartbeat timeout ({tier}, {elapsed:.0f}s) — removed")
+                phy = conn.physical_addr or key
+                if phy and phy not in self._offline_devices:
+                    self._offline_devices[phy] = {
+                        "LogicAddr": conn.logic_addr or "",
+                        "terminalHost": conn.remote_ip or "",
+                        "NetworkMode": conn.network_mode or 0,
+                        "BackMode": conn.back_mode or 0,
+                        "removed_at": now,
+                    }
+                asyncio.ensure_future(conn.close())
+
+        expired = [
+            k for k, v in list(self._offline_devices.items())
+            if now - v["removed_at"] > discard_time
+        ]
+        for k in expired:
+            self._offline_devices.pop(k, None)
 
         return dead
 

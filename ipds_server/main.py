@@ -15,6 +15,7 @@ from protocol.heartbeat import parse_heartbeat_data, build_heartbeat_response, b
 from protocol.models import HeartbeatData
 from protocol.auth import parse_auth_request, build_auth_response
 from protocol.ip_phone import parse_ip_phone_packet, build_ip_phone_response
+from protocol.status_query import parse_status_query_response, parse_status_query_request
 from server.mqtt_client import MqttClient
 from server.mqtt_handler import MqttHandler
 
@@ -148,35 +149,97 @@ async def handle_broadcast_stop(conn, packet_data):
 
 
 async def handle_auth(conn, packet_data):
-    """Handle authentication requests (Phase 5)."""
+    """Handle authentication requests.
+
+    Reference: GxDevice.cs lines 1061-1093
+    After auth success: update conn physical_addr/logic_addr and register in tcp_server.
+    """
     logger = logging.getLogger("ipds.handler")
     body = packet_data.get("body")
+    header = packet_data.get("header")
 
-    # Parse auth request
     auth_result = parse_auth_request(body.data)
     if not auth_result.success:
         logger.warning(f"[{conn.remote_addr}] Auth parse error: {auth_result.error}")
-        response = build_auth_response(conn.next_session_id(), False, "认证请求解析失败")
-        await conn.send_packet(response)
         return
 
     auth: AuthRequestData = auth_result.data
+
+    auth_type_names = {1: "用户名密码", 2: "数字证书", 3: "生物特征"}
+    auth_type_name = auth_type_names.get(auth.auth_type, f"未知({auth.auth_type})")
     logger.info(
-        f"[{conn.remote_addr}] 🔐 Auth request | "
-        f"用户={auth.username} | 物理码={auth.physical_code}"
+        f"[{conn.remote_addr}] Auth request | "
+        f"方式={auth_type_name} | 用户={auth.username} | 物理码={auth.physical_code}"
     )
 
-    # Verify credentials against config
-    if auth.username == config.auth_username and auth.password == config.auth_password:
-        conn.auth_status = True
-        logger.info(f"[{conn.physical_addr or conn.remote_addr}] ✅ Auth SUCCESS")
-        response = build_auth_response(conn.next_session_id(), True, "认证成功")
-    else:
-        conn.auth_status = False
-        logger.warning(f"[{conn.physical_addr or conn.remote_addr}] ❌ Auth FAILED")
-        response = build_auth_response(conn.next_session_id(), False, "用户名或密码错误")
+    # Update connection info from auth request
+    if auth.physical_code:
+        conn.physical_addr = auth.physical_code
+    if auth.source_code:
+        conn.logic_addr = auth.source_code
 
+    # Verify: auth_type=1 checks username/password; auth_type=2/3 always pass
+    cfg = conn._config
+    success = False
+    if auth.auth_type == 1:
+        if auth.username == cfg.auth_username and auth.password == cfg.auth_password:
+            success = True
+    elif auth.auth_type in (2, 3):
+        success = True
+
+    conn.auth_status = success
+
+    target_code = auth.source_code or ""
+    response = build_auth_response(
+        conn.next_session_id(),
+        success=success,
+        source_code=cfg.source_object_code,
+        target_code=target_code,
+        timing_offset=cfg.timing_offset,
+    )
     await conn.send_packet(response)
+
+    if success:
+        logger.info(f"[{conn.physical_addr or conn.remote_addr}] Auth SUCCESS")
+    else:
+        logger.warning(f"[{conn.physical_addr or conn.remote_addr}] Auth FAILED")
+
+
+async def handle_status_query(conn, packet_data):
+    """Handle terminal status query (0x11) — both request and response.
+
+    REQUEST (pkt_type=1, IPDS→terminal): parsed and logged.
+    RESPONSE (pkt_type=2, terminal→IPDS): parsed and stored in conn.params.
+    """
+    logger = logging.getLogger("ipds.handler")
+    body = packet_data.get("body")
+    header = packet_data.get("header")
+
+    if header.packet_type == 1:
+        req_result = parse_status_query_request(body.data)
+        if req_result.success:
+            ids = req_result.data
+            logger.info(
+                f"[{conn.physical_addr or conn.remote_addr}] Status query REQUEST: "
+                f"{len(ids)} params: {[f'0x{p:04x}' for p in ids]}"
+            )
+        else:
+            logger.warning(f"[{conn.physical_addr or conn.remote_addr}] Status query request parse error: {req_result.error}")
+        return
+
+    result = parse_status_query_response(body.data)
+    if not result.success:
+        logger.warning(f"[{conn.physical_addr or conn.remote_addr}] Status query response parse error: {result.error}")
+        return
+
+    data = result.data
+    params = data.get("params", {})
+    if params:
+        for pid, val in params.items():
+            conn.params[f"0x{pid:04x}"] = val.hex() if isinstance(val, (bytes, bytearray)) else str(val)
+        logger.info(f"[{conn.physical_addr or conn.remote_addr}] Status query response: {len(params)} params")
+    else:
+        logger.debug(f"[{conn.physical_addr or conn.remote_addr}] Status query response: no params")
 
 
 # ── Main ───────────────────────────────────────────────────────
@@ -276,10 +339,14 @@ async def main():
     dispatcher.register(BusinessType.HEARTBEAT, handle_heartbeat)
     dispatcher.register(BusinessType.START, handle_broadcast_start)
     dispatcher.register(BusinessType.STOP, handle_broadcast_stop)
+    dispatcher.register(BusinessType.STATUS_QUERY, handle_status_query)
     dispatcher.register(BusinessType.AUTH, handle_auth)
     dispatcher.register("ip_phone", handle_ip_phone)
 
     logger.info(f"  MQTT: {config.mqtt_host}:{config.mqtt_port} user={config.mqtt_username}")
+
+    # Startup: report all cached terminals as offline to platform
+    await mqtt_handler.publish_term_offline()
 
     # Periodic terminal status reporting (every 60 seconds)
     report_task = asyncio.create_task(_terminal_report_loop(mqtt_handler, interval=60))

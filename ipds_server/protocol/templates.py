@@ -125,10 +125,7 @@ BROADCAST_STOP_IN_FIELDS: list[PacketField] = [
 ]
 
 BROADCAST_STOP_OUT_FIELDS: list[PacketField] = [
-    PacketField("result_code", FieldType.UINT8, description="结果码"),
-    PacketField("desc_len", FieldType.UINT8, description="描述长度"),
-    PacketField("desc", FieldType.LEN_PREFIXED_GBK, length_field="desc_len", description="结果描述"),
-    PacketField("timestamp", FieldType.UINT32_BE, description="UTC时间戳"),
+    PacketField("ebm_id", FieldType.BCD, length=15, description="消息编码(30位BCD)"),
 ]
 
 AUTH_IN_FIELDS: list[PacketField] = [

@@ -33,8 +33,10 @@ class Connection:
         self.read_buffer = PacketBuffer()
         self._config = config
         self._closed = False
+        self._is_dexin: bool = False
         self._send_lock = asyncio.Lock()
         self.on_send_packet = None  # Optional callback(raw_bytes: bytes)
+        self._on_send_failure = None  # Optional callback() for outbound health
 
     async def send_packet(self, data: bytes):
         """Send raw bytes to the client (serialized via lock)."""
@@ -53,6 +55,9 @@ class Connection:
                         pass
             except Exception as e:
                 logger.error(f"[{self.remote_addr}] Send failed: {e}")
+                if self._on_send_failure:
+                    try: self._on_send_failure()
+                    except Exception: pass
                 await self.close()
 
     async def send_response(self, header: PacketHeader, body: PacketBody, verify_data: Optional[VerifyData] = None):

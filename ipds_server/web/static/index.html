@@ -211,6 +211,7 @@
     <script>
         const API = '';
         let selectedAddr = '';
+        let selectedLogicAddr = '';
         let selectedLogIdx = -1;
         let allLogs = [];
         let allPackets = [];
@@ -236,8 +237,9 @@
                     const auth = c.auth_status ? '✅' : '❌';
                     const hb = c.last_heartbeat ? new Date(c.last_heartbeat * 1000).toLocaleTimeString() : '-';
                     const addr = c.physical_addr || c.remote_addr;
+                    const logic = c.logic_addr || '';
                     const sel = addr === selectedAddr ? ' class="clickable selected"' : ' class="clickable"';
-                    return `<tr${sel} onclick="selectAddr('${escapeHtml(addr)}')"><td>${escapeHtml(addr)}</td><td>${alive}</td><td>${auth}</td><td>${hb}</td></tr>`;
+                    return `<tr${sel} onclick="selectAddr('${escapeHtml(addr)}','${escapeHtml(logic)}')"><td>${escapeHtml(addr)}</td><td>${alive}</td><td>${auth}</td><td>${hb}</td></tr>`;
                 }).join('');
                 select.innerHTML = '<option value="">全部终端</option>' +
                     conns.filter(c => c.alive).map(c => {
@@ -247,12 +249,14 @@
             } catch(e) { console.error(e); }
         }
 
-        function selectAddr(addr) {
+        function selectAddr(addr, logicAddr) {
             selectedAddr = selectedAddr === addr ? '' : addr;
+            selectedLogicAddr = selectedAddr ? (logicAddr || '') : '';
             selectedLogIdx = -1;
             renderLogs();
             document.getElementById('packet-detail').innerHTML = '<div class="detail-empty">↑ 点击上方日志条目查看数据包逐字节分析</div>';
-            document.getElementById('log-filter-hint').textContent = selectedAddr ? '(已筛选: ' + selectedAddr + ')' : '';
+            const hint = selectedAddr ? '(已筛选: ' + selectedAddr + (selectedLogicAddr && selectedLogicAddr !== '未注册' ? ', ' + selectedLogicAddr : '') + ')' : '';
+            document.getElementById('log-filter-hint').textContent = hint;
             refreshConnections();
         }
 
@@ -505,7 +509,7 @@
             // Render table
             let h = '<div style="color:#22d3ee;font-size:0.9em;margin-bottom:8px;font-weight:600;">🎤 IP话筒/适配器 (0x49)</div>';
             h += buildFieldTable(rows, bytes);
-            h += '<div style="margin-top:10px;"><span style="color:#94a3b8;font-size:0.78em;">完整数据包:</span><div class="detail-hex">'+fmtDump(bytes)+'</div></div>';
+            h += '<div style="margin-top:10px;"><div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;"><span style="color:#94a3b8;font-size:0.78em;">完整数据包:</span><button onclick="copyHex(this,'+JSON.stringify(hex)+')" style="background:#0f172a;color:#94a3b8;border:1px solid #1e293b;border-radius:3px;padding:2px 8px;font-size:0.72em;cursor:pointer;">复制 Hex</button></div><div class="detail-hex">'+fmtDump(bytes)+'</div></div>';
 
             document.getElementById('packet-detail').innerHTML = h;
         }
@@ -654,13 +658,39 @@
             }
 
             // Full packet hex dump
-            h+='<div style="margin-top:10px;"><span style="color:#94a3b8;font-size:0.78em;">完整数据包:</span><div class="detail-hex">'+fmtDump(bytes)+'</div></div>';
+            h+='<div style="margin-top:10px;"><div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;"><span style="color:#94a3b8;font-size:0.78em;">完整数据包:</span><button onclick="copyHex(this,'+JSON.stringify(hex)+')" style="background:#0f172a;color:#94a3b8;border:1px solid #1e293b;border-radius:3px;padding:2px 8px;font-size:0.72em;cursor:pointer;">复制 Hex</button></div><div class="detail-hex">'+fmtDump(bytes)+'</div></div>';
             document.getElementById('packet-detail').innerHTML = h;
         }
 
         function hexToBytes(hex){const r=[];for(let i=0;i<hex.length;i+=2)r.push(parseInt(hex.substr(i,2),16));return r;}
         function fH(b,s,l){let h='';for(let i=s;i<s+l&&i<b.length;i++)h+=b[i].toString(16).padStart(2,'0').toUpperCase();return h;}
         function dBCD(b,s,l){let r='';for(let i=s;i<s+l&&i<b.length;i++)r+=((b[i]>>4)&0xF).toString()+(b[i]&0xF).toString();return r;}
+        async function copyHex(btn, hex){
+            if(!hex){return;}
+            const original = btn.textContent;
+            let ok = false;
+            try{
+                if(navigator.clipboard && navigator.clipboard.writeText){
+                    await navigator.clipboard.writeText(hex.toUpperCase());
+                    ok = true;
+                }
+            }catch(e){}
+            if(!ok){
+                try{
+                    const ta=document.createElement('textarea');
+                    ta.value=hex.toUpperCase();
+                    ta.style.position='fixed';
+                    ta.style.opacity='0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    ok=document.execCommand('copy');
+                    document.body.removeChild(ta);
+                }catch(e){}
+            }
+            btn.textContent = ok ? '已复制 ✓' : '复制失败';
+            btn.style.color = ok ? '#22d3ee' : '#f87171';
+            setTimeout(()=>{btn.textContent=original;btn.style.color='';},1500);
+        }
         function fmtDump(b){
             let lines=[];
             for(let i=0;i<b.length;i+=16){

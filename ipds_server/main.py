@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import struct
 import sys
 
 import uvicorn
@@ -15,6 +16,7 @@ from protocol.heartbeat import parse_heartbeat_data, build_heartbeat_response, b
 from protocol.models import HeartbeatData
 from protocol.auth import parse_auth_request, build_auth_response
 from protocol.ip_phone import parse_ip_phone_packet, build_ip_phone_response
+from protocol.ip_phone_dexin import find_subtype, build_dexin_response
 from protocol.status_query import parse_status_query_response, parse_status_query_request
 from server.mqtt_client import MqttClient
 from server.mqtt_handler import MqttHandler
@@ -64,6 +66,12 @@ async def handle_heartbeat(conn, packet_data):
     """Handle heartbeat packets (Phase 3)."""
     logger = logging.getLogger("ipds.handler")
     body = packet_data.get("body")
+    header = packet_data.get("header")
+
+    # RESPONSE packets (terminal ACK to our heartbeat RES) — mark heartbeat only, do not re-reply.
+    # Without this guard, every terminal ACK would trigger another RES from us (duplicate SND).
+    if header.packet_type == 2:
+        return
 
     # Parse heartbeat data
     hb_result = parse_heartbeat_data(body.data)
@@ -148,6 +156,22 @@ async def handle_broadcast_stop(conn, packet_data):
     # TODO: Phase 4
 
 
+async def handle_playback_result(conn, packet_data):
+    """Handle terminal playback result report (0x15).
+
+    Log-only — no response packet is sent back to the terminal.
+    Reference: DeviceFactory.cs case 0x15
+    """
+    logger = logging.getLogger("ipds.handler")
+    body = packet_data.get("body")
+    data_hex = body.data.hex() if body.data else ""
+    logger.info(
+        f"[{conn.physical_addr or conn.remote_addr}] 0x15 Playback result | "
+        f"source={body.source_code} | data_len={body.data_length}"
+    )
+    logger.debug(f"  0x15 raw data: {data_hex}")
+
+
 async def handle_auth(conn, packet_data):
     """Handle authentication requests.
 
@@ -157,6 +181,11 @@ async def handle_auth(conn, packet_data):
     logger = logging.getLogger("ipds.handler")
     body = packet_data.get("body")
     header = packet_data.get("header")
+
+    # RESPONSE packets are terminal ACKs to our auth RES — data area is just
+    # ResCode/DescLen/timestamp, not a real auth request. Skip to avoid parse errors.
+    if header.packet_type == 2:
+        return
 
     auth_result = parse_auth_request(body.data)
     if not auth_result.success:
@@ -285,6 +314,65 @@ async def main():
     mqtt_client.start()
 
     # Register handlers (handle_ip_phone is a closure that captures mqtt_handler)
+
+    async def handle_ip_phone_live_dexin(conn, ip_phone_data, cmd_data: bytes):
+        """Handle dexin 0x49 live broadcast — reply via 0x49 instead of 0x00.
+
+        Dexin adapters expect the RTSP URL inside a 0x49 response frame
+        (语种1辅助数据#1, type=0xF2 terminal-info block), not via the
+        plain 0x00 binary response that standard adapters use.
+
+        MQTT publishing to the platform is delegated to the shared
+        ``mqtt_handler.handle_ip_phone_live`` (which skips its own
+        0x00 response when *send_response=False*).
+        """
+        ip_data = ip_phone_data.get("data")
+
+        # ── determine push host/port (common to start & stop) ──
+        is_lan = conn.remote_ip.startswith(config.rtsp_lan_template)
+        if is_lan:
+            push_host = config.rtsp_push_host
+            push_port = config.rtsp_push_port
+        else:
+            push_host = config.rtsp_push_host_out
+            push_port = config.rtsp_push_port_out
+
+        # 1) build dexin 0x49 response
+        STREAM_PID = 0x0502
+        URLNUM = 121
+        if ip_data.power_switch == 0x01:
+            response_cmd = build_dexin_response(
+                cmd_data, push_host, push_port,
+                stream_pid=STREAM_PID, urlnum=URLNUM, tail_word=0x0001,
+            )
+        elif ip_data.power_switch == 0x02:
+            response_cmd = build_dexin_response(
+                cmd_data, "", 0,
+                stream_pid=STREAM_PID, urlnum=URLNUM, tail_word=0x0001,
+            )
+        else:
+            return
+
+        # 2) wrap in 0x49 frame and send
+        hdr = bytearray([0x49, 0x02, 0x00, 0x04, 0x01])
+        hdr.extend(struct.pack(">I", len(response_cmd)))
+        response = bytes(hdr) + response_cmd
+        await conn.send_packet(response)
+        logger.info(
+            f"[{conn.physical_addr or conn.remote_addr}] 0x49 dexin "
+            f"{'start' if ip_data.power_switch == 0x01 else 'stop'}: "
+            f"replied via 0x49 ({len(response)}B)"
+        )
+
+        # 3) MQTT to platform — use pull URL (rtsp://ip:port/auto{urlnum})
+        rtsp_mqtt = f"rtsp://{push_host}:{push_port}/auto{URLNUM}" if ip_data.power_switch == 0x01 else ""
+        await mqtt_handler.handle_ip_phone_live(conn, ip_data, send_response=False,
+                                                rtsp_url=rtsp_mqtt)
+
+        # 4) tag web log as dexin and mark connection
+        conn._is_dexin = True
+        tcp_server.dispatcher.mark_last_ip_phone_dexin()
+
     async def handle_ip_phone(conn, ip_phone_data):
         ip_data = ip_phone_data.get("data")
         if not ip_data:
@@ -322,12 +410,34 @@ async def main():
                     logger.info(f"[0x49] PhyAddr fix: {conn.physical_addr}")
                     break
 
+        # ── Logic address registration for area-matching ────────
+        if ip_data.source_logic and not conn.logic_addr:
+            conn.logic_addr = ip_data.source_logic
+            tcp_server.register_physical_addr(conn, ip_data.source_logic)
+
         logger.info(
             f"[{conn.physical_addr or conn.remote_addr}] 0x49 | "
             f"powerSwitch={ip_data.power_switch} | volume={ip_data.volume} | "
             f"ebm_class={ip_data.ebm_class} | ebm_level={ip_data.ebm_level} | "
             f"resource_codes={ip_data.resource_codes}"
         )
+
+        # ── Dexin detection ──────────────────────────────────────
+        # Walk the raw cmd_data to the "保留数据长度(自定义)" field.
+        # If subType == 0x0005 this is a dexin local-broadcast
+        # request and must be answered with a 0x49 frame (not 0x00).
+        raw_hex = ip_phone_data.get("_raw_hex", "")
+        if raw_hex and ip_data.power_switch in (0x01, 0x02):
+            try:
+                raw = bytes.fromhex(raw_hex)
+                cmd = raw[9:]         # strip 9B 0x49 header
+                rc_end = 35 + ip_data.resource_code_number * ip_data.resource_code_length
+                result = find_subtype(cmd, rc_end)
+                if result and result[1] == 0x0005:
+                    await handle_ip_phone_live_dexin(conn, ip_phone_data, cmd)
+                    return
+            except Exception:
+                pass
 
         if ip_data.power_switch in (0x01, 0x02):
             await mqtt_handler.handle_ip_phone_live(conn, ip_data)
@@ -339,6 +449,7 @@ async def main():
     dispatcher.register(BusinessType.HEARTBEAT, handle_heartbeat)
     dispatcher.register(BusinessType.START, handle_broadcast_start)
     dispatcher.register(BusinessType.STOP, handle_broadcast_stop)
+    dispatcher.register(BusinessType.PLAYBACK_RESULT, handle_playback_result)
     dispatcher.register(BusinessType.STATUS_QUERY, handle_status_query)
     dispatcher.register(BusinessType.AUTH, handle_auth)
     dispatcher.register("ip_phone", handle_ip_phone)

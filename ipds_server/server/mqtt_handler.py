@@ -11,7 +11,7 @@ import logging
 import struct
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from server.mqtt_client import MqttClient
 from protocol.broadcast import build_broadcast_start, build_broadcast_stop, BroadcastStartData
@@ -129,6 +129,34 @@ def _build_stream_aux_data(stream_url: str) -> bytes:
     block.append(0x02)
     block.extend(struct.pack(">H", len(content)))
     block.extend(content)
+    return bytes(block)
+
+
+def _build_dexin_start_aux_data(stream_url: str, mac_bytes: bytes) -> bytes:
+    """Build dexin broadcast START auxiliary data block (2 entries).
+
+    Layout: aux_count(1B=0x02) + aux[1](type 0x02 audio) + aux[2](type 0xF2 terminal)
+
+    aux[1] 0x02: same as _build_stream_aux_data
+    aux[2] 0xF2: len=0x000B, data=06 + MAC(6B) + 01060000(4B) + 00(1B trailing?)
+    """
+    url_bytes = stream_url.encode("ascii")
+    content = bytearray()
+    content.append(0x01)
+    content.append(0x02)
+    content.extend(b"\x00\x00")
+    content.extend(b"\x00" * 9)
+    content.extend(url_bytes)
+
+    block = bytearray()
+    block.append(0x02)                          # aux_count = 2
+    block.append(0x02)                          # aux[1] type 0x02
+    block.extend(struct.pack(">H", len(content)))
+    block.extend(content)
+    # aux[2] type 0xF2
+    block.append(0xF2)
+    block.extend(struct.pack(">H", 11))          # len = 0x000B
+    block.extend(bytes([0x06]) + mac_bytes + bytes([0x01, 0x06, 0x00, 0x00, 0x00]))
     return bytes(block)
 
 
@@ -276,12 +304,25 @@ class MqttHandler:
                 continue
 
             for conn in conns:
-                sc = source_code or _build_source_object_code(target_code)
+                use_code = conn.logic_addr or target_code
+                sc = source_code or _build_source_object_code(use_code)
+                if getattr(conn, '_is_dexin', False):
+                    data_use = replace(data, event_type="00000")
+                    if stream_url:
+                        mac_hex = conn.physical_addr or ""
+                        mac_bytes = bytes.fromhex(mac_hex) if len(mac_hex) == 12 else bytes(6)
+                        data_use.aux_data_list = [
+                            _build_dexin_start_aux_data(stream_url, mac_bytes),
+                        ]
+                    else:
+                        data_use.aux_data_list = []
+                else:
+                    data_use = data
                 packet = build_broadcast_start(
                     session_id=conn.next_session_id(),
                     source_code=sc,
-                    target_code=target_code,
-                    data=data,
+                    target_code=use_code,
+                    data=data_use,
                     sign_flag=0,
                     sm2_private_key=self.config.sm2_private_key,
                 )
@@ -318,11 +359,12 @@ class MqttHandler:
                 continue
 
             for conn in conns:
-                sc = source_code or _build_source_object_code(target_code)
+                use_code = conn.logic_addr or target_code
+                sc = source_code or _build_source_object_code(use_code)
                 packet = build_broadcast_stop(
                     session_id=conn.next_session_id(),
                     source_code=sc,
-                    target_code=target_code,
+                    target_code=use_code,
                     ebm_id=ebm_id,
                     sign_flag=0,
                     sm2_private_key=self.config.sm2_private_key,
@@ -485,12 +527,17 @@ class MqttHandler:
 
     # ── 0x49 upstream: adapter/microphone live broadcast ────────
 
-    async def handle_ip_phone_live(self, conn, ip_data):
+    async def handle_ip_phone_live(self, conn, ip_data, send_response: bool = True,
+                                     rtsp_url: str = ""):
         """Handle 0x49 IP Phone/Adapter live broadcast start/stop.
 
         Called from main.py handle_ip_phone after parsing the 0x49 packet.
-        1. Reply to adapter with RTSP push address (for start)
+        1. Reply to adapter with RTSP push address (for start)   [skip if send_response=False]
         2. Publish MQTT to platform (ebs/dev2plat/0x49/4/{guid})
+
+        Args:
+            rtsp_url: Override the auto-generated RTSP URL.  When empty the
+                      URL is built from config (push_host/push_port/phy_addr/guid).
         """
         from datetime import datetime, timedelta
         from protocol.ip_phone import build_ip_phone_response, to_message_code35
@@ -499,20 +546,24 @@ class MqttHandler:
             guid = str(uuid.uuid4())
             phy_addr = conn.physical_addr or ""
 
-            is_lan = conn.remote_ip.startswith(self.config.rtsp_lan_template)
-            if is_lan:
-                push_host = self.config.rtsp_push_host
-                push_port = self.config.rtsp_push_port
+            if rtsp_url:
+                override_url = rtsp_url
             else:
-                push_host = self.config.rtsp_push_host_out
-                push_port = self.config.rtsp_push_port_out
+                is_lan = conn.remote_ip.startswith(self.config.rtsp_lan_template)
+                if is_lan:
+                    push_host = self.config.rtsp_push_host
+                    push_port = self.config.rtsp_push_port
+                else:
+                    push_host = self.config.rtsp_push_host_out
+                    push_port = self.config.rtsp_push_port_out
+                override_url = f"rtsp://{push_host}:{push_port}/{phy_addr}/{guid}"
+            rtsp_url = override_url
 
-            rtsp_url = f"rtsp://{push_host}:{push_port}/{phy_addr}/{guid}"
-
-            back_data = f"distribution:RTSP,{rtsp_url}".encode("ascii")
-            response = build_ip_phone_response(back_code=0, back_data=back_data)
-            await conn.send_packet(response)
-            logger.info(f"0x49 start: replied RTSP to {phy_addr} => {rtsp_url}")
+            if send_response:
+                back_data = f"distribution:RTSP,{rtsp_url}".encode("ascii")
+                response = build_ip_phone_response(back_code=0, back_data=back_data)
+                await conn.send_packet(response)
+                logger.info(f"0x49 start: replied RTSP to {phy_addr} => {rtsp_url}")
 
             target_ebr_list = self._resource_codes_to_ebr_ids(ip_data.resource_codes)
 
@@ -543,12 +594,13 @@ class MqttHandler:
             guid = str(uuid.uuid4())
             phy_addr = conn.physical_addr or ""
 
-            response = build_ip_phone_response(
-                back_code=0,
-                back_data=b"\x00" * 8,
-            )
-            await conn.send_packet(response)
-            logger.info(f"0x49 stop: replied to {phy_addr}")
+            if send_response:
+                response = build_ip_phone_response(
+                    back_code=0,
+                    back_data=b"\x00" * 8,
+                )
+                await conn.send_packet(response)
+                logger.info(f"0x49 stop: replied to {phy_addr}")
 
             joo = {
                 "ebmId": to_message_code35(ip_data.ebm_id),
@@ -573,7 +625,10 @@ class MqttHandler:
         target_code = ebr.to_logic_addr_18()
 
         if ebr.res_sub_type_seq != "00":
+            # logger.debug(f"[find_conn] exact match: ebr={ebr.raw}, target_code={target_code}")
             conn = self.tcp_server.get_connection(target_code)
+            # if not conn:
+                # logger.warning(f"[find_conn] no match for target_code={target_code}")
             return [conn] if conn else []
 
         area_prefix = ebr.area_code

@@ -105,6 +105,8 @@ class Dispatcher:
         ip_data = ip_phone_data.get("data")
         self._log_ip_phone(connection, ip_hdr, ip_data, raw_hex)
 
+        ip_phone_data["_raw_hex"] = raw_hex
+
         if "ip_phone" in self._handlers:
             try:
                 await self._handlers["ip_phone"](connection, ip_phone_data)
@@ -281,6 +283,17 @@ class Dispatcher:
         logger.info(
             f"[{addr}] IP话筒 | ebm_id={ebm_id} | {power_switch_name}"
         )
+
+    def mark_last_ip_phone_dexin(self):
+        """Tag the most recent IP Phone log/detail entry as dexin."""
+        for entry in reversed(self._log_buffer):
+            if "biz" in entry and "IP话筒" in str(entry.get("biz", "")):
+                entry["biz"] = "IP话筒 (dexin)"
+                break
+        for detail in reversed(self._packet_details):
+            if detail.get("is_ip_phone"):
+                detail["biz_name"] = "IP话筒 (dexin)"
+                break
 
     def log_sent_packet(self, connection, raw_bytes: bytes):
         """Log an outgoing (server->terminal) packet."""

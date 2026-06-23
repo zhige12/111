@@ -30,6 +30,8 @@ class TCPServer:
             "total_packets_sent": 0,
             "total_errors": 0,
         }
+        self._send_failures: int = 0
+        self._last_failure_check: float = time.time()
 
     async def start(self):
         """Start the TCP server."""
@@ -64,6 +66,7 @@ class TCPServer:
 
         conn = Connection(reader, writer, self.config)
         conn.on_send_packet = self.dispatcher.log_sent_packet
+        conn._on_send_failure = self._register_send_failure
         self._stats["total_connections"] += 1
 
         # Register connection (use remote addr as temp key until physical addr is known)
@@ -147,14 +150,35 @@ class TCPServer:
         self.connections[physical_addr] = conn
         self._offline_devices.pop(physical_addr, None)
 
-    def get_connection(self, physical_addr: str):
-        """Get a connection by physical address or remote address."""
-        conn = self.connections.get(physical_addr)
+    def get_connection(self, key: str):
+        """Get a connection by physical address, logic address, or remote addr key.
+
+        Lookup order:
+          1. Direct dict key (physical_addr or temp remote-addr key)
+          2. Match by physical_addr field
+          3. Match by logic_addr field (used by MQTT broadcast dispatch
+             where target is an 18-digit logic address)
+        """
+        conn = self.connections.get(key)
         if conn:
+            logger.debug(f"[get_connection] key={key!r} -> dict hit")
             return conn
-        for key, c in self.connections.items():
-            if c.physical_addr == physical_addr:
+        for k, c in self.connections.items():
+            if c.physical_addr == key:
+                logger.debug(f"[get_connection] key={key!r} -> physical_addr match (dict key={k!r})")
                 return c
+        for k, c in self.connections.items():
+            if c.logic_addr == key:
+                logger.debug(f"[get_connection] key={key!r} -> logic_addr match (dict key={k!r})")
+                return c
+        snapshot = ", ".join(
+            f"key={k!r}/phys={c.physical_addr!r}/logic={c.logic_addr!r}"
+            for k, c in list(self.connections.items())[:10]
+        )
+        logger.warning(
+            f"[get_connection] key={key!r} NOT FOUND. "
+            f"Current connections ({len(self.connections)}): {snapshot}"
+        )
         return None
 
     def find_logic_addr_by_phy_addr(self, phy_addr: str, area_prefix: str) -> str | None:
@@ -237,17 +261,32 @@ class TCPServer:
         return dead
 
     async def _cleanup_loop(self):
-        """Periodic cleanup of dead connections."""
+        """Periodic cleanup of dead connections and outbound health check."""
         while True:
             try:
                 await asyncio.sleep(self.config.cleanup_interval)
                 dead = self.cleanup_dead_connections()
                 if dead:
                     logger.info(f"Cleanup: removed {len(dead)} dead connection(s)")
+
+                now = time.time()
+                if now - self._last_failure_check >= 60:
+                    if self._send_failures > 0:
+                        logger.warning(
+                            f"⚠️ OUTBOUND ISSUE: {self._send_failures} send "
+                            f"failure(s) in the last 60s. "
+                            f"Possible gateway / routing / DNS problem."
+                        )
+                    self._send_failures = 0
+                    self._last_failure_check = now
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.exception(f"Cleanup loop error: {e}")
+
+    def _register_send_failure(self):
+        """Called from Connection.send_packet() on write failure."""
+        self._send_failures += 1
 
     def get_stats(self) -> dict:
         """Return server statistics."""

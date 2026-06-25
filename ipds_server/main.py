@@ -364,8 +364,20 @@ async def main():
             f"replied via 0x49 ({len(response)}B)"
         )
 
-        # 3) MQTT to platform — use pull URL (rtsp://ip:port/auto{urlnum})
-        rtsp_mqtt = f"rtsp://{push_host}:{push_port}/auto{URLNUM}" if ip_data.power_switch == 0x01 else ""
+        # 2.5) store push URL for dexin 0x00 frame response
+        if ip_data.power_switch == 0x01:
+            conn._dexin_push_url = (
+                f"distribution:RTSP,"
+                f"rtsp://{push_host}:{push_port}/designated_auto{URLNUM},"
+                f"{STREAM_PID}"
+            )
+
+        # 3) MQTT to platform — use pull URL
+        # ---------------------------------------------------------
+        # 统一切换为 designated_auto，注释掉下行为拉流地址
+        # 如需回退拉流地址，使用下行：
+        # rtsp_mqtt = f"rtsp://{push_host}:{push_port}/auto{URLNUM}" if ip_data.power_switch == 0x01 else ""
+        rtsp_mqtt = f"rtsp://{push_host}:{push_port}/designated_auto{URLNUM}" if ip_data.power_switch == 0x01 else ""
         await mqtt_handler.handle_ip_phone_live(conn, ip_data, send_response=False,
                                                 rtsp_url=rtsp_mqtt)
 

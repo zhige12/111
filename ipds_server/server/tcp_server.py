@@ -106,6 +106,26 @@ class TCPServer:
                         logger.warning(f"[{remote}] IP Phone parse error: {ip_result.error}")
                     continue
 
+                # Dexin 0x00 push-URL request (after 0x49 response)
+                if len(data) >= 8 and data[:7] == b"\x00" * 7:
+                    ebm_len = data[7]
+                    if len(data) >= 8 + ebm_len:
+                        push = getattr(conn, "_dexin_push_url", "")
+                        if push:
+                            body = bytes([len(push)]) + push.encode("ascii")
+                            response = b"\x00" * 7 + body
+                            await conn.send_packet(response)
+                            logger.info(
+                                f"[{remote}] dexin 0x00 push-URL replied "
+                                f"({len(response)}B)"
+                            )
+                        else:
+                            logger.warning(
+                                f"[{remote}] dexin 0x00 request ignored — "
+                                f"no push URL stored"
+                            )
+                    continue
+
                 # Feed data to standard packet buffer (handles sticky/half packets)
                 results = conn.read_buffer.feed(data)
 

@@ -50,10 +50,10 @@ class ServerConfig:
     # mqtt_log_enabled: bool = True
 
     # RTSP (内网)
-    rtsp_push_host: str = "172.16.3.59"
-    rtsp_push_port: int = 55082
-    rtsp_pull_host: str = "172.16.3.59"
-    rtsp_pull_port: int = 55082
+    rtsp_push_host: str = "172.16.3.77"
+    rtsp_push_port: int = 54172
+    rtsp_pull_host: str = "172.16.3.77"
+    rtsp_pull_port: int = 54172
 
     # RTSP (外网)
     rtsp_push_host_out: str = "219.232.84.32"

@@ -275,7 +275,11 @@ def build_dexin_response(request_cmd: bytes,
 
     if push_host:
         # pull URL  = aux[1] 0x3D + MQTT rtspServerAddress
-        pull_url_s = f"rtsp://{push_host}:{push_port}/auto{urlnum}"
+        # ---------------------------------------------------------
+        # 统一切换为 designated_auto，注释掉下行为拉流地址
+        # 如需回退拉流地址，使用下行：
+        # pull_url_s = f"rtsp://{push_host}:{push_port}/auto{urlnum}"
+        pull_url_s = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
         # push URL  = base for F2 desc
         push_url_s = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
         desc_s = (f"distribution:RTSP,distribution:RTSP,"

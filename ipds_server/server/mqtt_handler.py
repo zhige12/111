@@ -576,7 +576,7 @@ class MqttHandler:
                 "srcLogicAddress": ip_data.source_logic,
                 "powerSwitch": "1",
                 "ebmClass": str(ip_data.ebm_class),
-                "ebmType": ip_data.ebm_type or "00000",
+                "ebmType": ip_data.ebm_type.strip('\x00') or "00000",
                 "ebmLevel": str(ip_data.ebm_level),
                 "protocolType": "4",
                 "startTime": now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -645,11 +645,15 @@ class MqttHandler:
     def _area_match(target_area: str, conn_area: str) -> bool:
         """Area prefix matching (trailing zeros = higher level).
 
+        Only matches down the hierarchy: conn_area must start with target_area.
+        A village broadcast (e.g. "451302001001") reaches only that village,
+        not the parent town ("451302001") or other villages.
+
         Reference: ComponentData.AddrFormat()
         """
         t = MqttHandler._strip_trailing_zeros(target_area)
         c = MqttHandler._strip_trailing_zeros(conn_area)
-        return c.startswith(t) or t.startswith(c)
+        return c.startswith(t)
 
     @staticmethod
     def _strip_trailing_zeros(addr: str) -> str:

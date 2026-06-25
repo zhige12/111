@@ -1,6 +1,7 @@
 # 目录
 .openclaw
 .opencode
+ipds_server/logs/
 
 # 文件
 *.md

@@ -260,8 +260,8 @@ class MqttHandler:
         else:
             source_code = ""
 
-        start_ts = str_to_utc(start_time_str, self.config.play_time_use_utc) if start_time_str else now_utc()
-        end_ts = str_to_utc(end_time_str, self.config.play_time_use_utc) if end_time_str else (now_utc() + 3600)
+        start_ts = str_to_utc(start_time_str, self.config.play_time_timezone) if start_time_str else now_utc()
+        end_ts = str_to_utc(end_time_str, self.config.play_time_timezone) if end_time_str else (now_utc() + 3600)
 
         target_list = joo.get("targetEbrIdList", [])
         if not target_list:

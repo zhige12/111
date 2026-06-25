@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import struct
 import sys
 
@@ -20,6 +21,7 @@ from protocol.ip_phone_dexin import find_subtype, build_dexin_response
 from protocol.status_query import parse_status_query_response, parse_status_query_request
 from server.mqtt_client import MqttClient
 from server.mqtt_handler import MqttHandler
+from utils import easydarwin
 
 # ── Logging setup ──────────────────────────────────────────────
 
@@ -36,23 +38,54 @@ class ColorFormatter(logging.Formatter):
     RESET = "\033[0m"
 
     def format(self, record):
+        original = record.levelname
         color = self.COLORS.get(record.levelno, "")
-        record.levelname = f"{color}{record.levelname}{self.RESET}"
-        return super().format(record)
+        record.levelname = f"{color}{original}{self.RESET}"
+        result = super().format(record)
+        record.levelname = original          # restore so other handlers see plain text
+        return result
 
 
-def setup_logging(level: int = logging.DEBUG):
-    """Configure colored console logging."""
-    handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(
+def setup_logging(level: int = logging.DEBUG, log_dir: str = "logs"):
+    """Configure coloured console logging **and** daily file logging.
+
+    Console handler uses ANSI colours with ``HH:MM:SS`` timestamps.
+    File handler writes plain text with full ``YYYY-MM-DD HH:MM:SS`` timestamps.
+
+    File naming: ``ipds_YYYYMMDD_HHMMSS.log``
+    A new file is created at every process start.  Restarting on the same day
+    therefore produces a second file with a different timestamp suffix (rather
+    than appending to the existing one).
+    """
+    from datetime import datetime
+    import os as _os
+
+    root = logging.getLogger()
+    root.setLevel(level)
+
+    # --- Console handler (coloured) ---------------------------------
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(
         ColorFormatter(
             fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
             datefmt="%H:%M:%S",
         )
     )
-    root = logging.getLogger()
-    root.setLevel(level)
-    root.addHandler(handler)
+    root.addHandler(console)
+
+    # --- File handler (plain text, per-start) -----------------------
+    log_path = _os.path.abspath(log_dir)
+    _os.makedirs(log_path, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = _os.path.join(log_path, f"ipds_{stamp}.log")
+    file_handler = logging.FileHandler(filename, encoding="utf-8")
+    file_handler.setFormatter(
+        logging.Formatter(
+            fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+    root.addHandler(file_handler)
 
 
 # ── DUP parameter parsing from heartbeat ext_data ──────────────
@@ -288,7 +321,10 @@ async def _terminal_report_loop(mqtt_handler, interval: int = 60):
 
 async def main():
     config = load_config()
-    setup_logging(logging.getLevelNamesMapping().get(config.log_level.upper(), logging.DEBUG))
+    setup_logging(
+        logging.getLevelNamesMapping().get(config.log_level.upper(), logging.DEBUG),
+        log_dir=config.log_dir,
+    )
 
     logger = logging.getLogger("ipds")
     logger.info("=" * 50)
@@ -297,6 +333,8 @@ async def main():
     logger.info(f"  Web:  {config.web_host}:{config.web_port}")
     logger.info(f"  Auth: {config.auth_username}/***")
     logger.info(f"  HB timeout: {config.heartbeat_timeout}s")
+    logger.info(f"  Vendor: {config.vendor} | Push: {config.push_mode} | Area: {config.platform_area_code[:6]}")
+    logger.info(f"  Log dir: {os.path.abspath(config.log_dir)}")
     logger.info("=" * 50)
 
     # Create dispatcher
@@ -314,6 +352,38 @@ async def main():
     mqtt_client.start()
 
     # Register handlers (handle_ip_phone is a closure that captures mqtt_handler)
+
+    async def _dexin_pull_and_push(api_url, push_host, push_port, urlnum, conn):
+        """Background task: wait for pusher to appear, then start pull-and-push.
+
+        Continuously polls /api/v1/pushers until the adapter's RTSP stream
+        appears, then calls /api/v1/stream/start to create the /auto{N}
+        pull path for dexin terminals. Saves the returned stream ID to
+        conn._dexin_stream_id for later stream_stop.
+        """
+        phy_addr = conn.physical_addr or conn.remote_addr
+        src = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
+        dst = f"auto{urlnum}"
+        path_kw = f"designated_auto{urlnum}"
+
+        pusher_ok = await easydarwin.check_pusher(api_url, path_kw)
+        if not pusher_ok:
+            logger.warning(
+                f"[{phy_addr}] EasyDarwin pusher timeout (10 min): {path_kw}"
+            )
+            return
+
+        stream_id = await easydarwin.stream_start(api_url, src, dst)
+        if stream_id:
+            conn._dexin_stream_id = stream_id
+            logger.info(
+                f"[{phy_addr}] EasyDarwin pull-and-push ready: "
+                f"{src} -> {dst} (id={stream_id})"
+            )
+        else:
+            logger.warning(
+                f"[{phy_addr}] EasyDarwin stream_start failed: {src} -> {dst}"
+            )
 
     async def handle_ip_phone_live_dexin(conn, ip_phone_data, cmd_data: bytes):
         """Handle dexin 0x49 live broadcast — reply via 0x49 instead of 0x00.
@@ -372,11 +442,33 @@ async def main():
                 f"{STREAM_PID}"
             )
 
-        # 3) MQTT to platform — use pull URL
-        # ---------------------------------------------------------
-        # 统一切换为 designated_auto，注释掉下行为拉流地址
-        # 如需回退拉流地址，使用下行：
-        # rtsp_mqtt = f"rtsp://{push_host}:{push_port}/auto{URLNUM}" if ip_data.power_switch == 0x01 else ""
+            # ── EasyDarwin 拉转推: /designated_auto{N} → /auto{N} ──
+            # 后台 task 持续轮询 /api/v1/pushers 等待适配器推流建立,
+            # 确认后再调 stream_start. 不阻塞 0x49 回复和 MQTT 上报.
+            if config.easydarwin_api_url:
+                # 取消可能残留的旧 task
+                if conn._dexin_pull_task and not conn._dexin_pull_task.done():
+                    conn._dexin_pull_task.cancel()
+                conn._dexin_pull_task = asyncio.create_task(
+                    _dexin_pull_and_push(
+                        config.easydarwin_api_url,
+                        push_host, push_port, URLNUM,
+                        conn,
+                    )
+                )
+
+        elif ip_data.power_switch == 0x02:
+            # ── 停播: 取消还在等待的后台 task + 清理 /auto{N} ──
+            if conn._dexin_pull_task and not conn._dexin_pull_task.done():
+                conn._dexin_pull_task.cancel()
+                conn._dexin_pull_task = None
+            if config.easydarwin_api_url and conn._dexin_stream_id:
+                await easydarwin.stream_stop(
+                    config.easydarwin_api_url, conn._dexin_stream_id
+                )
+                conn._dexin_stream_id = ""
+
+        # 3) MQTT to platform — rtspServerAddress for platform
         rtsp_mqtt = f"rtsp://{push_host}:{push_port}/designated_auto{URLNUM}" if ip_data.power_switch == 0x01 else ""
         await mqtt_handler.handle_ip_phone_live(conn, ip_data, send_response=False,
                                                 rtsp_url=rtsp_mqtt)
@@ -434,22 +526,32 @@ async def main():
             f"resource_codes={ip_data.resource_codes}"
         )
 
-        # ── Dexin detection ──────────────────────────────────────
+        # ── Vendor / Dexin detection ────────────────────────────
         # Walk the raw cmd_data to the "保留数据长度(自定义)" field.
         # If subType == 0x0005 this is a dexin local-broadcast
         # request and must be answered with a 0x49 frame (not 0x00).
         raw_hex = ip_phone_data.get("_raw_hex", "")
         if raw_hex and ip_data.power_switch in (0x01, 0x02):
-            try:
-                raw = bytes.fromhex(raw_hex)
-                cmd = raw[9:]         # strip 9B 0x49 header
-                rc_end = 35 + ip_data.resource_code_number * ip_data.resource_code_length
-                result = find_subtype(cmd, rc_end)
-                if result and result[1] == 0x0005:
-                    await handle_ip_phone_live_dexin(conn, ip_phone_data, cmd)
-                    return
-            except Exception:
-                pass
+            vendor = config.vendor.strip().lower()
+            if vendor == "dexin":
+                try:
+                    raw = bytes.fromhex(raw_hex)
+                    cmd = raw[9:]         # strip 9B 0x49 header
+                    rc_end = 35 + ip_data.resource_code_number * ip_data.resource_code_length
+                    result = find_subtype(cmd, rc_end)
+                    if result and result[1] == 0x0005:
+                        await handle_ip_phone_live_dexin(conn, ip_phone_data, cmd)
+                        return
+                    logger.debug(
+                        f"[0x49] vendor=dexin but subType={result[1] if result else 'N/A':#06x} "
+                        f"(expected 0x0005); falling through to standard handler"
+                    )
+                except Exception as exc:
+                    logger.warning(f"[0x49] dexin subType parse error: {exc}")
+            elif vendor in ("", "null", "none"):
+                pass  # standard protocol only — no vendor extensions
+            else:
+                logger.debug(f"[0x49] vendor={config.vendor!r} not recognised; skipping dexin path")
 
         if ip_data.power_switch in (0x01, 0x02):
             await mqtt_handler.handle_ip_phone_live(conn, ip_data)

@@ -1,0 +1,64 @@
+{
+    "_comment": "IPDS 配置文件 — 如果某项填 null 或不填，则使用程序内置默认值。",
+
+    "tcp_host": "192.168.31.67",
+    "tcp_port": 53610,
+    "web_host": "0.0.0.0",
+    "web_port": 8080,
+
+    "auth_username": "admin",
+    "auth_password": "admin123",
+
+    "heartbeat_timeout": 60,
+    "heartbeat_interval": 30,
+
+    "source_object_code": "061245000000000000",
+    "platform_area_code": "450225000000",
+
+    "_comment_push_mode": "推流方式，可选值: TCP / UDP",
+    "push_mode": "TCP",
+
+    "_comment_vendor": "适配厂家，可选值: dexin / tunan / xindalu / xiyida / lutong / null（无任何厂家适配时填 null）",
+    "vendor": "dexin",
+
+    "_comment_play_time_timezone": "平台下发的 play_time 时间格式，可选值: utc / utc+8",
+    "play_time_timezone": "utc",
+
+    "log_dir": "logs",
+    "log_level": "DEBUG",
+
+    "_comment_easydarwin": "EasyDarwin 管理 API 地址，空则不调用拉转推",
+    "easydarwin_api_url": "http://172.16.3.77:10008",
+
+    "sm2_private_key": "3945208f7b2144b13f36e38ac6d39f95889393692860b51a42fb81ef4df7c5b8",
+
+    "mqtt_host": "172.16.3.77",
+    "mqtt_port": 1883,
+    "mqtt_username": "yjgb",
+    "mqtt_password": "m7VsaytKPTFfGENI",
+    "mqtt_secret_key": "bigdata450000000000",
+    "mqtt_keepalive": 60,
+
+    "_comment_mqtt_log": "是否开启 MQTT 日志，可选值: true / false",
+    "mqtt_log_enabled": true,
+
+    "rtsp_push_host": "172.16.3.77",
+    "rtsp_push_port": 54172,
+    "rtsp_pull_host": "172.16.3.77",
+    "rtsp_pull_port": 54172,
+
+    "rtsp_push_host_out": "219.232.84.32",
+    "rtsp_push_port_out": 55082,
+    "rtsp_pull_host_out": "219.232.84.32",
+    "rtsp_pull_port_out": 55082,
+
+    "rtsp_lan_template": "192.",
+    "live_duration_hours": 24,
+
+    "cleanup_interval": 30,
+    "ip_mic_00_modify": "00",
+    "timing_offset": 0,
+    "time_sync_interval": 60,
+    "outline_offset": 120,
+    "max_connections": 30000
+}

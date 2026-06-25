@@ -274,14 +274,10 @@ def build_dexin_response(request_cmd: bytes,
     mac = _extract_mac_from_request(request_cmd)
 
     if push_host:
-        # pull URL  = aux[1] 0x3D + MQTT rtspServerAddress
-        # ---------------------------------------------------------
-        # 统一切换为 designated_auto，注释掉下行为拉流地址
-        # 如需回退拉流地址，使用下行：
-        # pull_url_s = f"rtsp://{push_host}:{push_port}/auto{urlnum}"
+        # aux[1] 0x3D — 适配器推流地址 (自研终端也从 0x00 帧拿这个地址拉流)
         pull_url_s = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
-        # push URL  = base for F2 desc
-        push_url_s = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
+        # desc 里 — dexin 终端解析这个地址拉流 (路径少 "designated_" 前缀)
+        push_url_s = f"rtsp://{push_host}:{push_port}/auto{urlnum}"
         desc_s = (f"distribution:RTSP,distribution:RTSP,"
                   f"{push_url_s},{stream_pid},{stream_pid}")
     else:

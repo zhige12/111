@@ -332,7 +332,7 @@ async def main():
     logger.info(f"  TCP:  {config.tcp_host}:{config.tcp_port}")
     logger.info(f"  Web:  {config.web_host}:{config.web_port}")
     logger.info(f"  Auth: {config.auth_username}/***")
-    logger.info(f"  HB timeout: {config.heartbeat_timeout}s")
+    logger.info(f"  HB timeout: {config.outline_offset}s")
     logger.info(f"  Vendor: {config.vendor} | Push: {config.push_mode} | Area: {config.platform_area_code[:6]}")
     logger.info(f"  Log dir: {os.path.abspath(config.log_dir)}")
     logger.info("=" * 50)
@@ -381,9 +381,17 @@ async def main():
                 f"{src} -> {dst} (id={stream_id})"
             )
         else:
-            logger.warning(
-                f"[{phy_addr}] EasyDarwin stream_start failed: {src} -> {dst}"
-            )
+            # stream_start 返回 None 表示失败;
+            # 返回 "" 表示路径已存在 (上次启动残留), 无新 ID 可保存, 不算错误.
+            if stream_id == "":
+                logger.info(
+                    f"[{phy_addr}] EasyDarwin path {dst} already exists, "
+                    f"pull-and-push skipped (no new id)"
+                )
+            else:
+                logger.warning(
+                    f"[{phy_addr}] EasyDarwin stream_start failed: {src} -> {dst}"
+                )
 
     async def handle_ip_phone_live_dexin(conn, ip_phone_data, cmd_data: bytes):
         """Handle dexin 0x49 live broadcast — reply via 0x49 instead of 0x00.
@@ -399,7 +407,7 @@ async def main():
         ip_data = ip_phone_data.get("data")
 
         # ── determine push host/port (common to start & stop) ──
-        is_lan = conn.remote_ip.startswith(config.rtsp_lan_template)
+        is_lan = conn.remote_ip.startswith("172.") or conn.remote_ip.startswith("192.168.31")
         if is_lan:
             push_host = config.rtsp_push_host
             push_port = config.rtsp_push_port
@@ -469,7 +477,7 @@ async def main():
                 conn._dexin_stream_id = ""
 
         # 3) MQTT to platform — rtspServerAddress for platform
-        rtsp_mqtt = f"rtsp://{push_host}:{push_port}/designated_auto{URLNUM}" if ip_data.power_switch == 0x01 else ""
+        rtsp_mqtt = f"rtsp://{push_host}:{push_port}/auto{URLNUM}" if ip_data.power_switch == 0x01 else ""
         await mqtt_handler.handle_ip_phone_live(conn, ip_data, send_response=False,
                                                 rtsp_url=rtsp_mqtt)
 

@@ -549,7 +549,7 @@ class MqttHandler:
             if rtsp_url:
                 override_url = rtsp_url
             else:
-                is_lan = conn.remote_ip.startswith(self.config.rtsp_lan_template)
+                is_lan = conn.remote_ip.startswith("172.") or conn.remote_ip.startswith("192.168.31")
                 if is_lan:
                     push_host = self.config.rtsp_push_host
                     push_port = self.config.rtsp_push_port

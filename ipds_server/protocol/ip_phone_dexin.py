@@ -274,10 +274,10 @@ def build_dexin_response(request_cmd: bytes,
     mac = _extract_mac_from_request(request_cmd)
 
     if push_host:
-        # aux[1] 0x3D — 适配器推流地址 (自研终端也从 0x00 帧拿这个地址拉流)
-        pull_url_s = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
-        # desc 里 — dexin 终端解析这个地址拉流 (路径少 "designated_" 前缀)
-        push_url_s = f"rtsp://{push_host}:{push_port}/auto{urlnum}"
+        # aux[1] 0x3D — 终端拉流地址 (EasyDarwin pull-and-push 输出)
+        pull_url_s = f"rtsp://{push_host}:{push_port}/auto{urlnum}"
+        # desc 里 — 适配器推流地址
+        push_url_s = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
         desc_s = (f"distribution:RTSP,distribution:RTSP,"
                   f"{push_url_s},{stream_pid},{stream_pid}")
     else:

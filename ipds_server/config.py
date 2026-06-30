@@ -37,7 +37,6 @@ class ServerConfig:
     auth_password: str = "admin123"
 
     # Heartbeat
-    heartbeat_timeout: int = 60  # seconds
     heartbeat_interval: int = 30  # seconds
 
     # Platform resource encoding (18-digit BCD, 9 bytes)
@@ -121,7 +120,7 @@ class ServerConfig:
 
     # Offline detection: seconds without heartbeat before device is considered offline
     # Reference: App.config OutlineOffset default 120
-    outline_offset: int = 120
+    outline_offset: int = 200  # seconds — heartbeat threshold (1× = kick + State=2, 3× = forget)
 
     # Max TCP connections
     # Reference: DeviceFactory.cs MaxConnectCount = 30000
@@ -209,7 +208,6 @@ def load_config() -> ServerConfig:
         "web_port": "IPDS_WEB_PORT",
         "auth_username": "IPDS_AUTH_USERNAME",
         "auth_password": "IPDS_AUTH_PASSWORD",
-        "heartbeat_timeout": "IPDS_HEARTBEAT_TIMEOUT",
         "heartbeat_interval": "IPDS_HEARTBEAT_INTERVAL",
         "source_object_code": "IPDS_SOURCE_CODE",
         "sm2_private_key": "IPDS_SM2_PRIVATE_KEY",

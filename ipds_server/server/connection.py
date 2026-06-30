@@ -85,9 +85,14 @@ class Connection:
         return count
 
     def is_alive(self) -> bool:
-        """Check if connection is still alive based on heartbeat timeout."""
+        """Check if connection is still alive based on heartbeat timeout.
+
+        Uses outline_offset as the single heartbeat threshold (matching C# ClearInvalidLink).
+        cleanup_dead_connections removes entries past outline_offset, so
+        anything still in connections dict should be alive.
+        """
         elapsed = time.time() - self.last_heartbeat
-        return elapsed < self._config.heartbeat_timeout
+        return not self._closed and elapsed < self._config.outline_offset
 
     def mark_heartbeat(self):
         """Update last heartbeat timestamp."""

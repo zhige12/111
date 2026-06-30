@@ -9,7 +9,6 @@
     "auth_username": "admin",
     "auth_password": "admin123",
 
-    "heartbeat_timeout": 60,
     "heartbeat_interval": 30,
 
     "source_object_code": "061245000000000000",
@@ -59,6 +58,6 @@
     "ip_mic_00_modify": "00",
     "timing_offset": 0,
     "time_sync_interval": 60,
-    "outline_offset": 120,
+    "outline_offset": 200,
     "max_connections": 30000
 }

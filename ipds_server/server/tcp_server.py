@@ -164,6 +164,14 @@ class TCPServer:
                     conn._dexin_ffmpeg_proc = None
                 except Exception as exc:
                     logger.warning(f"[{phy or remote}] ffmpeg cleanup on disconnect: {exc}")
+            # 清理自研适配器场景的 ffmpeg 子进程 (vendor=dexin 时启动)
+            if getattr(conn, '_self_ffmpeg_proc', None):
+                try:
+                    from utils import ffmpeg_bridge
+                    await ffmpeg_bridge.stop_transcode(conn._self_ffmpeg_proc)
+                    conn._self_ffmpeg_proc = None
+                except Exception as exc:
+                    logger.warning(f"[{phy or remote}] self-ffmpeg cleanup on disconnect: {exc}")
             await conn.close()
 
     def register_physical_addr(self, conn: Connection, physical_addr: str):

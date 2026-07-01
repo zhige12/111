@@ -22,6 +22,7 @@ class Connection:
         self.last_heartbeat = time.time()
         self.session_id_counter = 0
         self._heartbeat_count: int = 0
+        self._time_synced: bool = False  # 首次时间同步是否已发送 (单次触发)
         self.physical_addr: Optional[str] = None
         self.logic_addr: Optional[str] = None
         self.work_status: int = 0
@@ -38,6 +39,8 @@ class Connection:
         self._dexin_stream_id: str = ""  # EasyDarwin 拉转推 ID (stream_start 返回)
         self._dexin_pull_task = None  # asyncio.Task for background pull-and-push
         self._dexin_ffmpeg_proc: Optional[asyncio.subprocess.Process] = None  # ffmpeg 转码子进程
+        self._self_ffmpeg_proc: Optional[asyncio.subprocess.Process] = None  # 自研适配器场景的 ffmpeg 子进程 (vendor=dexin 时启动)
+        self._self_pull_task = None  # asyncio.Task for self-adapter ffmpeg relay (vendor=dexin)
         self._send_lock = asyncio.Lock()
         self.on_send_packet = None  # Optional callback(raw_bytes: bytes)
         self._on_send_failure = None  # Optional callback() for outbound health

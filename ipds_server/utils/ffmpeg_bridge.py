@@ -1,19 +1,27 @@
-"""ffmpeg 桥接模块 — 拉取 EasyDarwin 上的 MPEG-TS 流, 转封装 + 重采样后推回.
+"""ffmpeg 桥接模块 — 拉取 EasyDarwin 上的 MPEG-TS 流, 剥离封装后推回.
 
 为什么需要这个模块:
-    dexin IP 话筒固件强制输出 MPEG-TS 封装 + 48000 Hz, 而 dexin 收扩机/
-    音柱硬件解码器只认裸 MP3 流 + 44100 Hz. 直接让终端拉 EasyDarwin 拉转推
-    输出的 /auto{N} 会听到沙沙声.
+    dexin IP 话筒固件强制输出 MPEG-TS 封装 (含 PAT/PMT 等_TS 包头),
+    而 dexin 收扩机/音柱硬件解码器只认裸 MP3 ES 流. 直接让终端拉
+    EasyDarwin 拉转推输出的 /auto{N} 会听到沙沙声.
 
-解决方案:
-    EasyDarwin 拉转推到中间路径 /ts_auto{N} (透传, 仍是 MPEG-TS/48k),
-    本模块启动 ffmpeg 子进程从 /ts_auto{N} 拉流, 解封装 + 重采样到 44100,
-    再推到 /auto{N} (裸 MP3/44.1k). 终端最终拉到的是它能解码的格式.
+解决方案 (只转封装, 不转码):
+    EasyDarwin 拉转推到中间路径 /ts_auto{N} (透传, 仍是 MPEG-TS),
+    本模块启动 ffmpeg 子进程从 /ts_auto{N} 拉流, 剥离 MPEG-TS 封装,
+    直接复制音频包 (-c:a copy) 到 /auto{N} (裸 MP3 ES 流).
+
+    编码参数完全保留 (Layer 3 + 48kHz + 128kbps), 与 dexin 原厂平台
+    输出格式完全一致. CPU 占用极低 (<1%), 无音质损失.
 
 命令模板:
     ffmpeg -rtsp_transport tcp -i <src> \\
-           -vn -ar 44100 -ac 2 -c:a libmp3lame -b:a 128k \\
+           -vn -c:a copy \\
            -f rtsp <dst>
+
+为什么不重采样到 44100:
+    早期方案曾重采样 48k → 44.1k + 重编码 (libmp3lame), 但实测发现
+    dexin 原厂平台直接用 48kHz 裸流就能让终端正常播响, 说明根因不在
+    采样率, 而在 MPEG-TS 封装本身. 重采样是多余的副作用, 已移除.
 """
 
 import asyncio
@@ -22,28 +30,19 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# 默认转码参数 (硬编码, 后续验证完毕可提取到 config)
-_DEFAULT_SAMPLE_RATE = 44100
-_DEFAULT_BITRATE = 128000
-_DEFAULT_CHANNELS = 2
-
 
 async def start_transcode(
     src_url: str,
     dst_url: str,
-    *,
-    sample_rate: int = _DEFAULT_SAMPLE_RATE,
-    bitrate: int = _DEFAULT_BITRATE,
-    channels: int = _DEFAULT_CHANNELS,
 ) -> Optional[asyncio.subprocess.Process]:
-    """启动 ffmpeg 转码子进程.
+    """启动 ffmpeg 转封装子进程 (不转码).
+
+    用 -c:a copy 直接复制音频包字节, 仅剥离 MPEG-TS 封装.
+    编码参数 (Layer 3 / 48kHz / 128kbps) 完全保留.
 
     Args:
-        src_url:     源 RTSP 地址 (如 rtsp://host:port/ts_auto121)
-        dst_url:     目标 RTSP 地址 (如 rtsp://host:port/auto121)
-        sample_rate: 重采样目标采样率 (默认 44100)
-        bitrate:     MP3 编码比特率 (默认 128000)
-        channels:    声道数 (默认 2 = stereo)
+        src_url:  源 RTSP 地址 (如 rtsp://host:port/ts_auto121, MPEG-TS 封装)
+        dst_url:  目标 RTSP 地址 (如 rtsp://host:port/auto121, 裸 MP3 ES 流)
 
     Returns:
         成功返回 subprocess.Process, 失败返回 None.
@@ -53,11 +52,8 @@ async def start_transcode(
         "-rtsp_transport", "tcp",
         "-i", src_url,
         "-vn",                           # 忽略视频流
-        "-ar", str(sample_rate),         # 重采样
-        "-ac", str(channels),            # 声道数
-        "-c:a", "libmp3lame",            # MP3 编码器
-        "-b:a", str(bitrate),            # 比特率
-        "-f", "rtsp",                    # 输出格式
+        "-c:a", "copy",                  # 直接复制音频包, 不重新编码
+        "-f", "rtsp",                    # 输出格式 (RTSP 推流)
         dst_url,
     ]
 

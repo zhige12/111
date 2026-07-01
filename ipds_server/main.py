@@ -5,6 +5,7 @@ import logging
 import os
 import struct
 import sys
+import uuid
 
 import uvicorn
 
@@ -124,9 +125,10 @@ async def handle_heartbeat(conn, packet_data):
 
     # Log heartbeat details (DEBUG only — web shows them)
     status_name = WorkStatus(hb.work_status).name if hb.work_status in (1, 2, 3) else f"unknown({hb.work_status})"
+    first_reg_name = "Y" if hb.first_register == 1 else "N"
     logger.debug(
         f"[{conn.physical_addr or conn.remote_addr}] Heartbeat | "
-        f"status={status_name} | first_register={'Y' if hb.first_register else 'N'} | "
+        f"status={status_name} | first_register={first_reg_name}({hb.first_register}) | "
         f"physical={hb.physical_addr} | logic={body.source_code}"
     )
 
@@ -163,9 +165,16 @@ async def handle_heartbeat(conn, packet_data):
     )
     await conn.send_packet(response)
 
-    # Periodic time sync (every N heartbeats, reference: GxDevice.cs:1149)
+    # Time sync trigger: periodic (every N heartbeats) OR first register.
+    # 终端通电后第一次心跳 first_register=1, 后续=2 (spec 2.5.3.1).
+    # 首次注册时立即同步, 确保新上线设备第一时间校正时间,
+    # 避免后续 0x49 开播因时间未校正而被终端拒绝播放.
+    # 同时用 _time_synced 兜底, 防止终端固件 first_register 异常.
     count = conn.tick_heartbeat_count()
-    if count % cfg.time_sync_interval == 0:
+    is_first_register = (hb.first_register == 1)
+    is_first_seen = not conn._time_synced
+    need_sync = (count % cfg.time_sync_interval == 0) or is_first_register or is_first_seen
+    if need_sync:
         time_sync = build_time_sync_packet(
             conn.next_session_id(),
             source_code=cfg.source_object_code,
@@ -173,7 +182,18 @@ async def handle_heartbeat(conn, packet_data):
             timing_offset=cfg.timing_offset,
         )
         await conn.send_packet(time_sync)
-        logger.debug(f"[{conn.physical_addr or conn.remote_addr}] Time sync (0x18) sent, heartbeat #{count}")
+        conn._time_synced = True
+        if is_first_register or is_first_seen:
+            logger.info(
+                f"[{conn.physical_addr or conn.remote_addr}] "
+                f"First heartbeat (first_register={hb.first_register}), "
+                f"time sync (0x18) sent immediately (heartbeat #{count})"
+            )
+        else:
+            logger.debug(
+                f"[{conn.physical_addr or conn.remote_addr}] "
+                f"Time sync (0x18) sent, heartbeat #{count}"
+            )
 
 
 async def handle_broadcast_start(conn, packet_data):
@@ -355,17 +375,22 @@ async def main():
     # Register handlers (handle_ip_phone is a closure that captures mqtt_handler)
 
     async def _dexin_pull_and_push(api_url, push_host, push_port, urlnum, conn) -> bool:
-        """执行 EasyDarwin 拉转推 + ffmpeg 转码, 同步等待就绪后返回.
+        """执行 EasyDarwin 拉转推 + ffmpeg 转封装, 同步等待就绪后返回.
 
         严格模式: 所有步骤成功才返回 True, 任一失败返回 False.
-        调用方在严格模式下根据返回值决定是否回复 0x49.
+        调用方在严格模式下根据返回值决定是否降级处理.
 
         流程:
             1. 等待 EasyDarwin 上 /designated_auto{N} 推流建立 (0.5s 间隔)
             2. EasyDarwin 拉转推到中间路径 /ts_auto{N} (透传, 仍是 MPEG-TS/48k)
-            3. 启动 ffmpeg 子进程: 拉 /ts_auto{N}, 解封装 + 重采样到 44100,
-               推到最终路径 /auto{N} (裸 MP3/44.1k)
+            3. 启动 ffmpeg 子进程: 拉 /ts_auto{N}, 剥离 MPEG-TS 封装 (-c:a copy),
+               推到最终路径 /auto{N} (裸 MP3 ES 流, 保留原 48kHz 采样率)
             4. 等待 ffmpeg 推流在 /auto{N} 注册成功 (0.5s 间隔, 10s 超时)
+
+        方案说明:
+            dexin IP 话筒固件强制输出 MPEG-TS 封装, 但终端硬件解码器只认
+            裸 MP3 ES 流. 用 ffmpeg -c:a copy 剥离 TS 封装, 不做转码/重采样,
+            CPU <1%, 音质无损, 编码参数与 dexin 原厂完全一致 (Layer 3 + 48kHz + 128kbps).
 
         Saves:
             conn._dexin_stream_id    — EasyDarwin 拉转推 ID (用于 stream_stop)
@@ -442,6 +467,71 @@ async def main():
         )
         return True
 
+    async def _self_adapter_relay_with_ffmpeg(
+        api_url, push_host, push_port, phy_addr, guid, conn, ip_data,
+    ) -> tuple[str, bool]:
+        """自研适配器场景的 ffmpeg 转封装 (vendor=dexin 时启用).
+
+        当系统配置了 dexin 厂家时, dexin 终端硬件解码器不识别自研适配器
+        推流的封装格式, 需要 ffmpeg 转封装到 /relay/{mac}/{uuid} 路径,
+        让所有终端统一拉这个路径.
+
+        流程:
+            1. 等待 EasyDarwin 上 /{mac}/{uuid} 推流建立 (自研适配器推流)
+            2. 启动 ffmpeg: 从 /{mac}/{uuid} 拉流, -c:a copy 转封装,
+               推到 /relay/{mac}/{uuid}
+            3. 等待 /relay/{mac}/{uuid} 推流注册成功
+
+        Returns:
+            (relay_url, ok) — relay_url 是转封装后的 URL, ok 表示是否就绪.
+            ok=False 时仍返回 relay_url (调用方决定是否降级使用原始 URL).
+        """
+        original_path = f"{phy_addr}/{guid}"
+        relay_path = f"relay/{phy_addr}/{guid}"
+        original_url = f"rtsp://{push_host}:{push_port}/{original_path}"
+        relay_url = f"rtsp://{push_host}:{push_port}/{relay_path}"
+        phy_display = conn.physical_addr or conn.remote_addr
+
+        # ── 1. 等自研适配器推流就绪 ────────────────────────────
+        pusher_ok = await easydarwin.check_pusher(api_url, original_path, interval=0.5)
+        if not pusher_ok:
+            logger.warning(f"[{phy_display}] self-adapter pusher timeout: {original_path}")
+            return relay_url, False
+
+        # ── 2. 启动 ffmpeg 转封装: /mac/uuid -> /relay/mac/uuid ──
+        proc = await ffmpeg_bridge.start_transcode(original_url, relay_url)
+        if proc is None:
+            logger.error(
+                f"[{phy_display}] self-adapter ffmpeg failed to start: "
+                f"{original_url} -> {relay_url}"
+            )
+            return relay_url, False
+        conn._self_ffmpeg_proc = proc
+
+        # ── 3. 等 /relay/mac/uuid 推流注册成功 ─────────────────
+        ready = await easydarwin.check_pusher(
+            api_url, relay_path,
+            max_retries=20,   # 20 × 0.5s = 10s 超时
+            interval=0.5,
+        )
+        if not ready:
+            logger.error(
+                f"[{phy_display}] self-adapter ffmpeg 推流 {relay_path} "
+                f"10 秒内未在 EasyDarwin 注册"
+            )
+            return relay_url, False
+
+        logger.info(
+            f"[{phy_display}] self-adapter ffmpeg relay ready: "
+            f"{original_path} -> {relay_path} (pid={proc.pid})"
+        )
+
+        # 后台监控 ffmpeg 生命周期 (仅日志告警)
+        asyncio.create_task(
+            ffmpeg_bridge.watch_transcode(proc, tag=phy_display)
+        )
+        return relay_url, True
+
     async def handle_ip_phone_live_dexin(conn, ip_phone_data, cmd_data: bytes):
         """Handle dexin 0x49 live broadcast — reply via 0x49 instead of 0x00.
 
@@ -483,7 +573,7 @@ async def main():
         # ──────────────────────────────────────────────────────
         # 开播流程 (非阻塞时序):
         #   1. 立即回 0x49 (让话筒切换通道开始推流)
-        #   2. 后台启动一个 task: 跑 ffmpeg 拉转推 + 等就绪后上报 MQTT
+        #   2. 后台启动一个 task: 跑 ffmpeg 转封装 + 等就绪后上报 MQTT
         # 这样 0x49 响应和事件循环不被阻塞, 其他话筒/连接正常处理
         # ──────────────────────────────────────────────────────
         if ip_data.power_switch == 0x01:
@@ -517,9 +607,9 @@ async def main():
                 f"{STREAM_PID}"
             )
 
-            # 后台 task: 等 ffmpeg 就绪后再上报 MQTT (不阻塞当前协程)
+            # 后台 task: 等 ffmpeg 转封装就绪后再上报 MQTT (不阻塞当前协程)
             async def _delayed_mqtt_after_ffmpeg():
-                """后台执行: ffmpeg 拉转推 -> 就绪后上报 MQTT 给平台.
+                """后台执行: ffmpeg 转封装 -> 就绪后上报 MQTT 给平台.
 
                 如果 ffmpeg 失败/超时, 仍降级上报 MQTT (终端可能 404).
                 """
@@ -537,12 +627,12 @@ async def main():
                         if not ok:
                             logger.error(
                                 f"[{conn.physical_addr or conn.remote_addr}] "
-                                f"ffmpeg 拉转推未成功, 降级: 仍上报 MQTT (终端可能 404)"
+                                f"ffmpeg 转封装未成功, 降级: 仍上报 MQTT (终端可能 404)"
                             )
                     except asyncio.TimeoutError:
                         logger.error(
                             f"[{conn.physical_addr or conn.remote_addr}] "
-                            f"ffmpeg 拉转推 15 秒超时, 降级: 仍上报 MQTT (终端可能 404)"
+                            f"ffmpeg 转封装 15 秒超时, 降级: 仍上报 MQTT (终端可能 404)"
                         )
                     # 后台监控 ffmpeg 生命周期 (仅日志告警)
                     if conn._dexin_ffmpeg_proc:
@@ -657,7 +747,68 @@ async def main():
                 logger.debug(f"[0x49] vendor={config.vendor!r} not recognised; skipping dexin path")
 
         if ip_data.power_switch in (0x01, 0x02):
-            await mqtt_handler.handle_ip_phone_live(conn, ip_data)
+            # ── vendor=dexin 时, 自研适配器开播走 ffmpeg 转封装 ──
+            # dexin 终端硬件解码器不识别自研适配器推流的封装格式,
+            # 需要 ffmpeg -c:a copy 转封装到 /relay/{mac}/{uuid},
+            # 让所有终端统一拉这个路径.
+            # vendor!=dexin 时保持现状, 不启动 ffmpeg (零开销).
+            if (ip_data.power_switch == 0x01
+                    and config.vendor.strip().lower() == "dexin"
+                    and config.easydarwin_api_url):
+                phy_addr = conn.physical_addr or ""
+                guid = str(uuid.uuid4())
+
+                # 内外网判断 (与 mqtt_handler.handle_ip_phone_live 一致)
+                is_lan = conn.remote_ip.startswith("172.") or conn.remote_ip.startswith("192.168.31")
+                if is_lan:
+                    push_host = config.rtsp_push_host
+                    push_port = config.rtsp_push_port
+                else:
+                    push_host = config.rtsp_push_host_out
+                    push_port = config.rtsp_push_port_out
+
+                # 0x49 响应给自研适配器: 用原始 /mac/uuid (适配器推到这里)
+                original_url = f"rtsp://{push_host}:{push_port}/{phy_addr}/{guid}"
+                back_data = f"distribution:RTSP,{original_url}".encode("ascii")
+                from protocol.ip_phone import build_ip_phone_response
+                response = build_ip_phone_response(back_code=0, back_data=back_data)
+                await conn.send_packet(response)
+                logger.info(f"[{phy_addr}] 0x49 start (self+vendor=dexin): replied RTSP => {original_url}")
+
+                # 后台 task: 等 ffmpeg 转封装就绪后再上报 MQTT (不阻塞当前协程)
+                async def _delayed_self_mqtt_with_ffmpeg():
+                    relay_url, ok = await asyncio.wait_for(
+                        _self_adapter_relay_with_ffmpeg(
+                            config.easydarwin_api_url,
+                            push_host, push_port, phy_addr, guid, conn, ip_data,
+                        ),
+                        timeout=15.0,
+                    )
+                    if not ok:
+                        logger.error(
+                            f"[{phy_addr}] self-adapter ffmpeg 转封装未成功, "
+                            f"降级: 上报原始 URL {original_url}"
+                        )
+                        relay_url = original_url  # 降级用原始 URL
+                    # 上报 MQTT (用 relay_url 或降级 URL)
+                    await mqtt_handler.handle_ip_phone_live(
+                        conn, ip_data, send_response=False, rtsp_url=relay_url,
+                    )
+
+                conn._self_pull_task = asyncio.create_task(_delayed_self_mqtt_with_ffmpeg())
+
+            elif ip_data.power_switch == 0x02 and conn._self_ffmpeg_proc:
+                # ── 停播: 杀自研适配器的 ffmpeg 进程 ──
+                await ffmpeg_bridge.stop_transcode(conn._self_ffmpeg_proc)
+                conn._self_ffmpeg_proc = None
+                if conn._self_pull_task and not conn._self_pull_task.done():
+                    conn._self_pull_task.cancel()
+                    conn._self_pull_task = None
+                await mqtt_handler.handle_ip_phone_live(conn, ip_data)
+
+            else:
+                # 标准路径 (vendor != dexin, 或停播无 ffmpeg)
+                await mqtt_handler.handle_ip_phone_live(conn, ip_data)
         else:
             from protocol.ip_phone import build_ip_phone_response
             response = build_ip_phone_response(back_code=0, back_data=b"OK")

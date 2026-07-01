@@ -22,6 +22,7 @@ from protocol.status_query import parse_status_query_response, parse_status_quer
 from server.mqtt_client import MqttClient
 from server.mqtt_handler import MqttHandler
 from utils import easydarwin
+from utils import ffmpeg_bridge
 
 # ── Logging setup ──────────────────────────────────────────────
 
@@ -353,45 +354,93 @@ async def main():
 
     # Register handlers (handle_ip_phone is a closure that captures mqtt_handler)
 
-    async def _dexin_pull_and_push(api_url, push_host, push_port, urlnum, conn):
-        """Background task: wait for pusher to appear, then start pull-and-push.
+    async def _dexin_pull_and_push(api_url, push_host, push_port, urlnum, conn) -> bool:
+        """执行 EasyDarwin 拉转推 + ffmpeg 转码, 同步等待就绪后返回.
 
-        Continuously polls /api/v1/pushers until the adapter's RTSP stream
-        appears, then calls /api/v1/stream/start to create the /auto{N}
-        pull path for dexin terminals. Saves the returned stream ID to
-        conn._dexin_stream_id for later stream_stop.
+        严格模式: 所有步骤成功才返回 True, 任一失败返回 False.
+        调用方在严格模式下根据返回值决定是否回复 0x49.
+
+        流程:
+            1. 等待 EasyDarwin 上 /designated_auto{N} 推流建立 (0.5s 间隔)
+            2. EasyDarwin 拉转推到中间路径 /ts_auto{N} (透传, 仍是 MPEG-TS/48k)
+            3. 启动 ffmpeg 子进程: 拉 /ts_auto{N}, 解封装 + 重采样到 44100,
+               推到最终路径 /auto{N} (裸 MP3/44.1k)
+            4. 等待 ffmpeg 推流在 /auto{N} 注册成功 (0.5s 间隔, 10s 超时)
+
+        Saves:
+            conn._dexin_stream_id    — EasyDarwin 拉转推 ID (用于 stream_stop)
+            conn._dexin_ffmpeg_proc  — ffmpeg 子进程 (用于停播时清理)
+
+        Returns:
+            True 表示 /auto{N} 已就绪可拉流, False 表示任一步骤失败.
         """
         phy_addr = conn.physical_addr or conn.remote_addr
         src = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
-        dst = f"auto{urlnum}"
+        ts_path = f"ts_auto{urlnum}"                  # EasyDarwin 中间路径
+        ts_url = f"rtsp://{push_host}:{push_port}/{ts_path}"
+        auto_path = f"auto{urlnum}"                   # ffmpeg 最终推流路径
+        auto_url = f"rtsp://{push_host}:{push_port}/{auto_path}"
         path_kw = f"designated_auto{urlnum}"
 
-        pusher_ok = await easydarwin.check_pusher(api_url, path_kw)
+        # ── 1. 等 dexin 推流就绪 (0.5s 间隔, 总 ~10 分钟) ────────
+        pusher_ok = await easydarwin.check_pusher(api_url, path_kw, interval=0.5)
         if not pusher_ok:
             logger.warning(
-                f"[{phy_addr}] EasyDarwin pusher timeout (10 min): {path_kw}"
+                f"[{phy_addr}] EasyDarwin pusher timeout: {path_kw}"
             )
-            return
+            return False
 
-        stream_id = await easydarwin.stream_start(api_url, src, dst)
+        # ── 2. EasyDarwin 拉转推到中间路径 /ts_auto{N} ───────────
+        stream_id = await easydarwin.stream_start(api_url, src, ts_path)
         if stream_id:
             conn._dexin_stream_id = stream_id
             logger.info(
                 f"[{phy_addr}] EasyDarwin pull-and-push ready: "
-                f"{src} -> {dst} (id={stream_id})"
+                f"{src} -> {ts_path} (id={stream_id})"
             )
         else:
-            # stream_start 返回 None 表示失败;
-            # 返回 "" 表示路径已存在 (上次启动残留), 无新 ID 可保存, 不算错误.
             if stream_id == "":
                 logger.info(
-                    f"[{phy_addr}] EasyDarwin path {dst} already exists, "
+                    f"[{phy_addr}] EasyDarwin path {ts_path} already exists, "
                     f"pull-and-push skipped (no new id)"
                 )
             else:
                 logger.warning(
-                    f"[{phy_addr}] EasyDarwin stream_start failed: {src} -> {dst}"
+                    f"[{phy_addr}] EasyDarwin stream_start failed: "
+                    f"{src} -> {ts_path}"
                 )
+                # 拉转推失败不阻塞 ffmpeg — /ts_auto{N} 可能已经存在
+
+        # ── 3. 启动 ffmpeg 转码: /ts_auto{N} -> /auto{N} ─────────
+        proc = await ffmpeg_bridge.start_transcode(ts_url, auto_url)
+        if proc is None:
+            logger.error(
+                f"[{phy_addr}] ffmpeg transcode failed to start: "
+                f"{ts_url} -> {auto_url}"
+            )
+            return False
+        conn._dexin_ffmpeg_proc = proc
+
+        # ── 4. 等待 ffmpeg 推流在 /auto{N} 注册成功 ─────────────
+        # ffmpeg 从启动到第一个 RTSP 包推出有 ~0.5-1s 延迟
+        # 用 check_pusher 查询 EasyDarwin 上的推流列表, 直到出现 auto{N}
+        ready = await easydarwin.check_pusher(
+            api_url, auto_path,
+            max_retries=20,   # 20 × 0.5s = 10s 超时
+            interval=0.5,
+        )
+        if not ready:
+            logger.error(
+                f"[{phy_addr}] ffmpeg 推流 {auto_path} 10 秒内未在 EasyDarwin 注册, "
+                f"严格模式: 视为失败"
+            )
+            return False
+
+        logger.info(
+            f"[{phy_addr}] ffmpeg transcode ready: {ts_path} -> {auto_path} "
+            f"(pid={proc.pid}, 终端可拉 {auto_url})"
+        )
+        return True
 
     async def handle_ip_phone_live_dexin(conn, ip_phone_data, cmd_data: bytes):
         """Handle dexin 0x49 live broadcast — reply via 0x49 instead of 0x00.
@@ -431,7 +480,24 @@ async def main():
         else:
             return
 
-        # 2) wrap in 0x49 frame and send
+        # ──────────────────────────────────────────────────────
+        # 开播流程 (非阻塞时序):
+        #   1. 立即回 0x49 (让话筒切换通道开始推流)
+        #   2. 后台启动一个 task: 跑 ffmpeg 拉转推 + 等就绪后上报 MQTT
+        # 这样 0x49 响应和事件循环不被阻塞, 其他话筒/连接正常处理
+        # ──────────────────────────────────────────────────────
+        if ip_data.power_switch == 0x01:
+            # 取消可能残留的旧 pull task
+            if conn._dexin_pull_task and not conn._dexin_pull_task.done():
+                conn._dexin_pull_task.cancel()
+                conn._dexin_pull_task = None
+
+            # 先杀残留的 ffmpeg 进程 (上次停播未清理干净的兜底)
+            if conn._dexin_ffmpeg_proc:
+                await ffmpeg_bridge.stop_transcode(conn._dexin_ffmpeg_proc)
+                conn._dexin_ffmpeg_proc = None
+
+        # ── 2) 立即回 0x49 (无论开播/停播, 让话筒第一时间收到响应) ──
         hdr = bytearray([0x49, 0x02, 0x00, 0x04, 0x01])
         hdr.extend(struct.pack(">I", len(response_cmd)))
         response = bytes(hdr) + response_cmd
@@ -442,44 +508,73 @@ async def main():
             f"replied via 0x49 ({len(response)}B)"
         )
 
-        # 2.5) store push URL for dexin 0x00 frame response
+        # ── 开播: 后台 task 异步执行 ffmpeg + MQTT 上报 ──────────
         if ip_data.power_switch == 0x01:
+            # 2.5) store push URL for dexin 0x00 frame response
             conn._dexin_push_url = (
                 f"distribution:RTSP,"
                 f"rtsp://{push_host}:{push_port}/designated_auto{URLNUM},"
                 f"{STREAM_PID}"
             )
 
-            # ── EasyDarwin 拉转推: /designated_auto{N} → /auto{N} ──
-            # 后台 task 持续轮询 /api/v1/pushers 等待适配器推流建立,
-            # 确认后再调 stream_start. 不阻塞 0x49 回复和 MQTT 上报.
-            if config.easydarwin_api_url:
-                # 取消可能残留的旧 task
-                if conn._dexin_pull_task and not conn._dexin_pull_task.done():
-                    conn._dexin_pull_task.cancel()
-                conn._dexin_pull_task = asyncio.create_task(
-                    _dexin_pull_and_push(
-                        config.easydarwin_api_url,
-                        push_host, push_port, URLNUM,
-                        conn,
-                    )
+            # 后台 task: 等 ffmpeg 就绪后再上报 MQTT (不阻塞当前协程)
+            async def _delayed_mqtt_after_ffmpeg():
+                """后台执行: ffmpeg 拉转推 -> 就绪后上报 MQTT 给平台.
+
+                如果 ffmpeg 失败/超时, 仍降级上报 MQTT (终端可能 404).
+                """
+                rtsp_mqtt = f"rtsp://{push_host}:{push_port}/auto{URLNUM}"
+                if config.easydarwin_api_url:
+                    try:
+                        ok = await asyncio.wait_for(
+                            _dexin_pull_and_push(
+                                config.easydarwin_api_url,
+                                push_host, push_port, URLNUM,
+                                conn,
+                            ),
+                            timeout=15.0,
+                        )
+                        if not ok:
+                            logger.error(
+                                f"[{conn.physical_addr or conn.remote_addr}] "
+                                f"ffmpeg 拉转推未成功, 降级: 仍上报 MQTT (终端可能 404)"
+                            )
+                    except asyncio.TimeoutError:
+                        logger.error(
+                            f"[{conn.physical_addr or conn.remote_addr}] "
+                            f"ffmpeg 拉转推 15 秒超时, 降级: 仍上报 MQTT (终端可能 404)"
+                        )
+                    # 后台监控 ffmpeg 生命周期 (仅日志告警)
+                    if conn._dexin_ffmpeg_proc:
+                        asyncio.create_task(
+                            ffmpeg_bridge.watch_transcode(
+                                conn._dexin_ffmpeg_proc,
+                                tag=conn.physical_addr or conn.remote_addr,
+                            )
+                        )
+                # 上报 MQTT (无论 ffmpeg 是否就绪)
+                await mqtt_handler.handle_ip_phone_live(
+                    conn, ip_data, send_response=False, rtsp_url=rtsp_mqtt,
                 )
 
+            conn._dexin_pull_task = asyncio.create_task(_delayed_mqtt_after_ffmpeg())
+
         elif ip_data.power_switch == 0x02:
-            # ── 停播: 取消还在等待的后台 task + 清理 /auto{N} ──
-            if conn._dexin_pull_task and not conn._dexin_pull_task.done():
-                conn._dexin_pull_task.cancel()
-                conn._dexin_pull_task = None
+            # ── 停播: 杀 ffmpeg + 清理 EasyDarwin ──
+            # 先杀 ffmpeg 子进程 (避免推流端先关导致 ffmpeg 卡住)
+            if conn._dexin_ffmpeg_proc:
+                await ffmpeg_bridge.stop_transcode(conn._dexin_ffmpeg_proc)
+                conn._dexin_ffmpeg_proc = None
+            # 再停 EasyDarwin 拉转推
             if config.easydarwin_api_url and conn._dexin_stream_id:
                 await easydarwin.stream_stop(
                     config.easydarwin_api_url, conn._dexin_stream_id
                 )
                 conn._dexin_stream_id = ""
 
-        # 3) MQTT to platform — rtspServerAddress for platform
-        rtsp_mqtt = f"rtsp://{push_host}:{push_port}/auto{URLNUM}" if ip_data.power_switch == 0x01 else ""
-        await mqtt_handler.handle_ip_phone_live(conn, ip_data, send_response=False,
-                                                rtsp_url=rtsp_mqtt)
+            # MQTT to platform (停播: 空URL)
+            await mqtt_handler.handle_ip_phone_live(conn, ip_data, send_response=False,
+                                                    rtsp_url="")
 
         # 4) tag web log as dexin and mark connection
         conn._is_dexin = True

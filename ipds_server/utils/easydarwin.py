@@ -207,9 +207,10 @@ async def check_pusher(
 def _extract_stream_id(body: str) -> Optional[str]:
     """从 stream_start 响应中提取拉流 ID.
 
-    EasyDarwin 实际返回有两种格式:
-      1. JSON: {"ID": "xxx"} 或 {"id": "xxx"}
-      2. 纯字符串: 直接是 ID 本身 (如 "RkSk7cBvRz")
+    EasyDarwin 实际返回有三种格式:
+      1. JSON object: {"ID": "xxx"} 或 {"id": "xxx"}
+      2. JSON string: "m2gng2fDR" (带引号的 JSON-encoded string)
+      3. 纯字符串: m2gng2fDR (不带引号)
 
     排除错误响应 (如 "Path xxx already exists" / "404 page not found").
     """
@@ -229,6 +230,10 @@ def _extract_stream_id(body: str) -> Optional[str]:
             stream_id = data.get("ID") or data.get("id")
             if stream_id:
                 return str(stream_id)
+        elif isinstance(data, str):
+            # JSON-encoded string: "m2gng2fDR" (json.loads 已剥离引号)
+            if data and 4 <= len(data) <= 64:
+                return data
         return None
     except (json.JSONDecodeError, ValueError):
         pass

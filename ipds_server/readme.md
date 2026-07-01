@@ -2,6 +2,17 @@
 
 应急广播协议（IPDS）TCP 长连接测试服务器。支持心跳、开播/停播、身份认证、IP 话筒等完整协议栈。
 
+## 功能特性
+
+- 完整 IPDS 协议栈（心跳/开播/停播/认证/IP话筒/状态查询/授时同步）
+- MQTT 平台对接（下行指令分发 + 上行终端状态聚合上报）
+- **dexin IP 话筒适配器支持**（0x49 扩展协议 + ffmpeg 转码中转层）
+  - 自动检测 MPEG-TS/48k 推流并转码为裸 MP3/44.1k
+  - 终端兼容自研适配器和 dexin 适配器（同 URL 拉流）
+  - 详见 [dexin 适配器集成文档](../docs/dexin_适配器集成.md)
+- Web 控制台（连接管理 + 日志查看 + 手动开播/停播）
+- 设备持久化（JSON 格式，断电不丢失离线设备列表）
+
 ## 快速开始
 
 ### 安装依赖
@@ -126,6 +137,8 @@ ipds_server/
     ├── __init__.py
     ├── bcd.py               # BCD 编解码
     ├── crc32.py             # CRC32 计算
+    ├── easydarwin.py        # EasyDarwin API 客户端 (stream_start/stream_stop/check_pusher)
+    ├── ffmpeg_bridge.py     # ffmpeg 转码子进程封装 (dexin 流格式转换)
     └── time_util.py         # 时间转换
 ```
 
@@ -137,7 +150,7 @@ ipds_server/
 | 开播 | `0x01` | 平台下发开播指令 |
 | 停播 | `0x02` | 平台下发停播指令 |
 | 身份认证 | `0x30` | 终端认证请求 |
-| IP 话筒 | `0x49` | IP 话筒终端上报（独立协议） |
+| IP 话筒 | `0x49` | IP 话筒终端上报（独立协议，含 dexin 扩展：subType=0x0005） |
 
 ## 测试策略
 
@@ -158,6 +171,8 @@ ipds_server/
 - **Uvicorn** — ASGI 服务器
 - **asyncio** — 异步 TCP 服务
 - **paho-mqtt** — MQTT 客户端
+- **aiohttp** — EasyDarwin API 异步调用
+- **ffmpeg** — dexin 流格式转码（系统命令行调用）
 - **纯标准库** — 协议编解码（struct、binascii）
 
 ## MQTT 集成

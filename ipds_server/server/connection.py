@@ -37,6 +37,7 @@ class Connection:
         self._dexin_push_url: str = ""
         self._dexin_stream_id: str = ""  # EasyDarwin 拉转推 ID (stream_start 返回)
         self._dexin_pull_task = None  # asyncio.Task for background pull-and-push
+        self._dexin_ffmpeg_proc: Optional[asyncio.subprocess.Process] = None  # ffmpeg 转码子进程
         self._send_lock = asyncio.Lock()
         self.on_send_packet = None  # Optional callback(raw_bytes: bytes)
         self._on_send_failure = None  # Optional callback() for outbound health

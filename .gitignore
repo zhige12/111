@@ -4,6 +4,7 @@
 ipds_server/logs/
 
 # 文件
+ipds_server/data/terminals.json
 *.md
 
 # Python缓存文件

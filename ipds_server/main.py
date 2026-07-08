@@ -354,7 +354,7 @@ async def main():
     logger.info(f"  Web:  {config.web_host}:{config.web_port}")
     logger.info(f"  Auth: {config.auth_username}/***")
     logger.info(f"  HB timeout: {config.outline_offset}s")
-    logger.info(f"  Vendor: {config.vendor} | Push: {config.push_mode} | Area: {config.platform_area_code[:6]}")
+    logger.info(f"  Vendor: {config.vendor} | Push: {config.default_push_mode} | Area: {config.platform_area_code[:6]}")
     logger.info(f"  Log dir: {os.path.abspath(config.log_dir)}")
     logger.info("=" * 50)
 
@@ -374,18 +374,18 @@ async def main():
 
     # Register handlers (handle_ip_phone is a closure that captures mqtt_handler)
 
-    async def _dexin_pull_and_push(api_url, push_host, push_port, urlnum, conn) -> bool:
+    async def _dexin_pull_and_push(api_url, push_host, push_port, urlnum, conn, channel_format) -> bool:
         """执行 EasyDarwin 拉转推 + ffmpeg 转封装, 同步等待就绪后返回.
 
         严格模式: 所有步骤成功才返回 True, 任一失败返回 False.
         调用方在严格模式下根据返回值决定是否降级处理.
 
         流程:
-            1. 等待 EasyDarwin 上 /designated_auto{N} 推流建立 (0.5s 间隔)
-            2. EasyDarwin 拉转推到中间路径 /ts_auto{N} (透传, 仍是 MPEG-TS/48k)
-            3. 启动 ffmpeg 子进程: 拉 /ts_auto{N}, 剥离 MPEG-TS 封装 (-c:a copy),
-               推到最终路径 /auto{N} (裸 MP3 ES 流, 保留原 48kHz 采样率)
-            4. 等待 ffmpeg 推流在 /auto{N} 注册成功 (0.5s 间隔, 10s 超时)
+            1. 等待 EasyDarwin 上 /designated_{fmt}{N} 推流建立 (0.5s 间隔)
+            2. EasyDarwin 拉转推到中间路径 /ts_{fmt}{N} (透传, 仍是 MPEG-TS/48k)
+            3. 启动 ffmpeg 子进程: 拉 /ts_{fmt}{N}, 剥离 MPEG-TS 封装 (-c:a copy),
+               推到最终路径 /{fmt}{N} (裸 MP3 ES 流, 保留原 48kHz 采样率)
+            4. 等待 ffmpeg 推流在 /{fmt}{N} 注册成功 (0.5s 间隔, 10s 超时)
 
         方案说明:
             dexin IP 话筒固件强制输出 MPEG-TS 封装, 但终端硬件解码器只认
@@ -397,15 +397,15 @@ async def main():
             conn._dexin_ffmpeg_proc  — ffmpeg 子进程 (用于停播时清理)
 
         Returns:
-            True 表示 /auto{N} 已就绪可拉流, False 表示任一步骤失败.
+            True 表示 /{fmt}{N} 已就绪可拉流, False 表示任一步骤失败.
         """
         phy_addr = conn.physical_addr or conn.remote_addr
-        src = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
-        ts_path = f"ts_auto{urlnum}"                  # EasyDarwin 中间路径
+        src = f"rtsp://{push_host}:{push_port}/designated_{channel_format}{urlnum}"
+        ts_path = f"ts_{channel_format}{urlnum}"        # EasyDarwin 中间路径
         ts_url = f"rtsp://{push_host}:{push_port}/{ts_path}"
-        auto_path = f"auto{urlnum}"                   # ffmpeg 最终推流路径
+        auto_path = f"{channel_format}{urlnum}"          # ffmpeg 最终推流路径 (auto/ch)
         auto_url = f"rtsp://{push_host}:{push_port}/{auto_path}"
-        path_kw = f"designated_auto{urlnum}"
+        path_kw = f"designated_{channel_format}{urlnum}"
 
         # ── 1. 等 dexin 推流就绪 (0.5s 间隔, 总 ~10 分钟) ────────
         pusher_ok = await easydarwin.check_pusher(api_url, path_kw, interval=0.5)
@@ -555,17 +555,21 @@ async def main():
             push_port = config.rtsp_push_port_out
 
         # 1) build dexin 0x49 response
-        STREAM_PID = 0x0502
-        URLNUM = 121
+        STREAM_PID = config.dexin_stream_pid
+        URLNUM = config.dexin_channel_number
         if ip_data.power_switch == 0x01:
             response_cmd = build_dexin_response(
                 cmd_data, push_host, push_port,
                 stream_pid=STREAM_PID, urlnum=URLNUM, tail_word=0x0001,
+                push_mode=config.dexin_push_mode,
+                channel_format=config.dexin_channel_format,
             )
         elif ip_data.power_switch == 0x02:
             response_cmd = build_dexin_response(
                 cmd_data, "", 0,
                 stream_pid=STREAM_PID, urlnum=URLNUM, tail_word=0x0001,
+                push_mode=config.dexin_push_mode,
+                channel_format=config.dexin_channel_format,
             )
         else:
             return
@@ -603,7 +607,7 @@ async def main():
             # 2.5) store push URL for dexin 0x00 frame response
             conn._dexin_push_url = (
                 f"distribution:RTSP,"
-                f"rtsp://{push_host}:{push_port}/designated_auto{URLNUM},"
+                f"rtsp://{push_host}:{push_port}/designated_{config.dexin_channel_format}{URLNUM},"
                 f"{STREAM_PID}"
             )
 
@@ -613,7 +617,7 @@ async def main():
 
                 如果 ffmpeg 失败/超时, 仍降级上报 MQTT (终端可能 404).
                 """
-                rtsp_mqtt = f"rtsp://{push_host}:{push_port}/auto{URLNUM}"
+                rtsp_mqtt = f"rtsp://{push_host}:{push_port}/{config.dexin_channel_format}{URLNUM}"
                 if config.easydarwin_api_url:
                     try:
                         ok = await asyncio.wait_for(
@@ -621,6 +625,7 @@ async def main():
                                 config.easydarwin_api_url,
                                 push_host, push_port, URLNUM,
                                 conn,
+                                channel_format=config.dexin_channel_format,
                             ),
                             timeout=15.0,
                         )

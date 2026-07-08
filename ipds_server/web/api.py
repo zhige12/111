@@ -1,15 +1,19 @@
 """IPDS Web API — FastAPI endpoints."""
 
+import glob
 import logging
+import os
 import struct
 import time
-from typing import Optional
+from collections import deque
+from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel
 
+from config import get_config_snapshot, save_config
 from protocol.broadcast import (
     BroadcastStartData,
     build_broadcast_start,
@@ -41,20 +45,25 @@ class BroadcastStopRequest(BaseModel):
     sign_flag: int = 0
 
 
-def _build_stream_aux_data(stream_url: str) -> bytes:
+class ConfigUpdateRequest(BaseModel):
+    updates: dict[str, Any]
+
+
+def _build_stream_aux_data(stream_url: str, audio_codec: str) -> bytes:
     """构造音频流辅助数据块，放入 aux_data_list。
 
     结构：
       辅助数据数量(1B) + 辅助数据类型(1B: 2=音频) + 辅助数据长度(2B) + 内容
     内容：
-      01(传输协议=RTSP) + 02(编码=MPEG1-layerII) + 00 00(PID)
+      01(传输协议=RTSP) + 编码(1B: 02=MPEG1-LII / 01=MP3) + 00 00(PID)
       + 00*9(预留) + stream_url(ASCII)
     """
     url_bytes = stream_url.encode("ascii")
+    codec_byte = 0x02 if audio_codec == "MPEG1-LII" else 0x01
     # 内容: 协议(1) + 编码(1) + PID(2) + 预留(9) + URL
     content = bytearray()
     content.append(0x01)              # 传输协议: RTSP
-    content.append(0x02)              # 音频编码: MPEG1-layerII
+    content.append(codec_byte)        # 音频编码: MPEG1-LII=0x02 / MP3=0x01
     content.extend(b"\x00\x00")       # 音频PID
     content.extend(b"\x00" * 9)       # 预留9字节
     content.extend(url_bytes)         # 流地址
@@ -144,7 +153,7 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
         # 构造 aux_data_list：先放 stream_url 辅助数据，再放额外 hex 辅助数据
         aux_data_list = []
         if req.stream_url:
-            aux_data_list.append(_build_stream_aux_data(req.stream_url))
+            aux_data_list.append(_build_stream_aux_data(req.stream_url, config.dexin_audio_codec))
         if req.aux_data:
             aux_data_list.append(bytes.fromhex(req.aux_data))
 
@@ -188,7 +197,7 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
 
         aux_data_list = []
         if req.stream_url:
-            aux_data_list.append(_build_stream_aux_data(req.stream_url))
+            aux_data_list.append(_build_stream_aux_data(req.stream_url, config.dexin_audio_codec))
         if req.aux_data:
             aux_data_list.append(bytes.fromhex(req.aux_data))
 
@@ -272,6 +281,41 @@ def create_app(tcp_server, dispatcher, config) -> FastAPI:
     async def get_stats():
         """Get server statistics."""
         return tcp_server.get_stats()
+
+    @app.get("/api/config")
+    async def get_config():
+        """Return current config values with metadata for Web UI."""
+        return get_config_snapshot()
+
+    @app.post("/api/config")
+    async def update_config(req: ConfigUpdateRequest):
+        """Write config updates to config.json. Requires manual restart to take effect."""
+        ok, msg = save_config(req.updates)
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        return {"ok": True, "msg": msg}
+
+    @app.get("/api/serverlogs")
+    async def get_server_logs(lines: int = 1000):
+        """Return the last N lines of the most recent server log file."""
+        lines = max(100, min(lines, 1000))
+        module_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        log_dir = os.path.join(module_dir, "logs")
+        log_files = sorted(glob.glob(os.path.join(log_dir, "ipds_*.log")), key=os.path.getmtime)
+        if not log_files:
+            return {"file": "", "lines": [], "total": 0}
+        latest = log_files[-1]
+        try:
+            with open(latest, "r", encoding="utf-8", errors="replace") as fh:
+                tail = deque(fh, maxlen=lines)
+        except OSError as exc:
+            logger.warning("Failed to read log file %s: %s", latest, exc)
+            return {"file": os.path.basename(latest), "lines": [], "total": 0}
+        return {
+            "file": os.path.basename(latest),
+            "lines": list(tail),
+            "total": len(tail),
+        }
 
     # ── Static files ───────────────────────────────────────────
 

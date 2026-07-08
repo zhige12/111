@@ -110,16 +110,17 @@ def _logic_addr_18_to_ebr_23(logic_addr_18: str, res_sub_type: str = "01") -> st
     return f"{level}{area}031401{res_sub_type}{n}"
 
 
-def _build_stream_aux_data(stream_url: str) -> bytes:
+def _build_stream_aux_data(stream_url: str, audio_codec: str) -> bytes:
     """Build audio stream auxiliary data block for broadcast start.
 
     Layout: aux_count(1B) + aux_type(1B: 2=audio) + aux_len(2B) + content
-    Content: protocol(1) + coding(1) + PID(2) + reserved(9) + url(ASCII)
+    Content: protocol(1) + coding(1: 02=MPEG1-LII / 01=MP3) + PID(2) + reserved(9) + url(ASCII)
     """
+    codec_byte = 0x02 if audio_codec == "MPEG1-LII" else 0x01
     url_bytes = stream_url.encode("ascii")
     content = bytearray()
     content.append(0x01)
-    content.append(0x02)
+    content.append(codec_byte)
     content.extend(b"\x00\x00")
     content.extend(b"\x00" * 9)
     content.extend(url_bytes)
@@ -132,7 +133,7 @@ def _build_stream_aux_data(stream_url: str) -> bytes:
     return bytes(block)
 
 
-def _build_dexin_start_aux_data(stream_url: str, mac_bytes: bytes) -> bytes:
+def _build_dexin_start_aux_data(stream_url: str, mac_bytes: bytes, audio_codec: str) -> bytes:
     """Build dexin broadcast START auxiliary data block (2 entries).
 
     Layout: aux_count(1B=0x02) + aux[1](type 0x02 audio) + aux[2](type 0xF2 terminal)
@@ -140,10 +141,11 @@ def _build_dexin_start_aux_data(stream_url: str, mac_bytes: bytes) -> bytes:
     aux[1] 0x02: same as _build_stream_aux_data
     aux[2] 0xF2: len=0x000B, data=06 + MAC(6B) + 01060000(4B) + 00(1B trailing?)
     """
+    codec_byte = 0x02 if audio_codec == "MPEG1-LII" else 0x01
     url_bytes = stream_url.encode("ascii")
     content = bytearray()
     content.append(0x01)
-    content.append(0x02)
+    content.append(codec_byte)
     content.extend(b"\x00\x00")
     content.extend(b"\x00" * 9)
     content.extend(url_bytes)
@@ -277,7 +279,9 @@ class MqttHandler:
 
         aux_data_list = []
         if stream_url:
-            aux_data_list.append(_build_stream_aux_data(stream_url))
+            # .sdp 结尾的流地址（平台标准开播）固定用 MPEG1-LII，不受 dexin_audio_codec 影响
+            codec = "MPEG1-LII" if stream_url.lower().endswith(".sdp") else self.config.dexin_audio_codec
+            aux_data_list.append(_build_stream_aux_data(stream_url, codec))
 
         data = BroadcastStartData(
             ebm_id=ebm_id,
@@ -311,8 +315,9 @@ class MqttHandler:
                     if stream_url:
                         mac_hex = conn.physical_addr or ""
                         mac_bytes = bytes.fromhex(mac_hex) if len(mac_hex) == 12 else bytes(6)
+                        codec = "MPEG1-LII" if stream_url.lower().endswith(".sdp") else self.config.dexin_audio_codec
                         data_use.aux_data_list = [
-                            _build_dexin_start_aux_data(stream_url, mac_bytes),
+                            _build_dexin_start_aux_data(stream_url, mac_bytes, codec),
                         ]
                     else:
                         data_use.aux_data_list = []

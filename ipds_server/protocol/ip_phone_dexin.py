@@ -211,9 +211,11 @@ def _extract_mac_from_request(cmd: bytes) -> bytes:
 def build_dexin_response(request_cmd: bytes,
                          push_host: str,
                          push_port: int,
+                         stream_pid: int,
+                         urlnum: int,
+                         push_mode: str,
+                         channel_format: str,
                          stream_type: int = 0x01,
-                         stream_pid: int = 0x0502,
-                         urlnum: int = 121,
                          tail_word: int = 0x0001) -> bytes:
     """Build a dexin 0x49 cmd_data response block.
 
@@ -223,10 +225,12 @@ def build_dexin_response(request_cmd: bytes,
         request_cmd:  91+ bytes of dexin request cmd_data (body after 9B header).
         push_host:    RTSP server host.  Pass "" for stop.
         push_port:    RTSP server port.
+        stream_pid:   stream elemental PID. Also used in the pull/push URL paths
+                      and aux[2] 0xF0 data.
+        urlnum:       numeric suffix for pull/push URL paths.
+        push_mode:    "TCP" or "UDP" — first distribution value.
+        channel_format: "auto" or "ch" — pull/push URL path prefix.
         stream_type:  stream type byte (default 0x01).
-        stream_pid:   stream elemental PID (default 0x0502).  Also used in
-                      the pull/push URL paths and aux[2] 0xF0 data.
-        urlnum:       numeric suffix for pull/push URL paths (default 121).
         tail_word:    first 2 bytes of tail reserved data (default 0x0001).
     """
     rcn = request_cmd[33]
@@ -235,14 +239,15 @@ def build_dexin_response(request_cmd: bytes,
     pid_str = f"{stream_pid:04X}"
 
     # ── 1.  request-preserved fields ─────────────────────────────
+    is_stop = not push_host
     buf.extend(request_cmd[0:15])            # ebmId 15B
     buf.append(request_cmd[15])              # power_switch
     buf.append(request_cmd[16])              # ebm_class
-    buf.extend(b"\x30\x30\x30\x30\x30")      # ebm_type — ASCII "00000"
-    buf.append(request_cmd[22])              # ebm_level
+    buf.extend(b"\x00\x00\x00\x00\x00" if is_stop else b"\x30\x30\x30\x30\x30")  # ebm_type
+    buf.append(0x00 if is_stop else request_cmd[22])  # ebm_level
     buf.extend(request_cmd[23:27])           # start_time
     buf.extend(request_cmd[27:31])           # end_time
-    buf.append(request_cmd[31])              # volume
+    buf.append(0xFF if is_stop else request_cmd[31])  # volume
     buf.append(request_cmd[32])              # rcType
     buf.append(rcn)                          # rcNum
     buf.append(rcl)                          # rcLen
@@ -263,6 +268,13 @@ def build_dexin_response(request_cmd: bytes,
     buf.extend(b"\x00\x00")                  # desc2Len 2B — zero
 
     # ── 3.  multilingual block ───────────────────────────────────
+    if is_stop:
+        buf.append(0x00)                      # multiLingualNum = 0
+        buf.append(0x00)                      # ipIdLen = 0
+        buf.extend(b"\x05\x01")              # subType — 0x0501
+        buf.extend(b"\x00\x03\x0A\x00")      # reserved
+        return bytes(buf)
+
     buf.append(0x01)                          # multiLingualNum 1B
     buf.extend(b"\x7A\x68\x6F")              # lang code — "zho"
     buf.append(0x00)                          # charset — GB 2312
@@ -273,24 +285,25 @@ def build_dexin_response(request_cmd: bytes,
     #   auxiliary data — three entries (0x3D / 0xF0 / 0xF2)
     mac = _extract_mac_from_request(request_cmd)
 
+    dist1 = "UDP" if push_mode == "UDP" else "RTSP"
     if push_host:
         # aux[1] 0x3D — 终端拉流地址 (EasyDarwin pull-and-push 输出)
-        pull_url_s = f"rtsp://{push_host}:{push_port}/auto{urlnum}"
+        pull_url_s = f"rtsp://{push_host}:{push_port}/{channel_format}{urlnum}"
         # desc 里 — 适配器推流地址
-        push_url_s = f"rtsp://{push_host}:{push_port}/designated_auto{urlnum}"
-        desc_s = (f"distribution:RTSP,distribution:RTSP,"
+        push_url_s = f"rtsp://{push_host}:{push_port}/designated_{channel_format}{urlnum}"
+        desc_s = (f"distribution:{dist1},distribution:RTSP,"
                   f"{push_url_s},{stream_pid},{stream_pid}")
     else:
         pull_url_s = ""
         push_url_s = ""
-        desc_s = "distribution:RTSP,distribution:RTSP,"
+        desc_s = f"distribution:{dist1},distribution:RTSP,"
 
     pull_url = pull_url_s.encode("ascii")
     desc = desc_s.encode("utf-8")
     reserved_f2 = bytes([0x00, 0x06]) + struct.pack(">H", len(desc))
 
-    #   aux[2] 0xF0 — 12B (01 + PID + FF + 8B零)
-    aux2_data = (bytes([0x01])
+    #   aux[2] 0xF0 — 12B (stream_type + PID + FF + 8B零)
+    aux2_data = (bytes([stream_type])
                  + bytes.fromhex(pid_str)
                  + bytes([0xFF])
                  + bytes(8))

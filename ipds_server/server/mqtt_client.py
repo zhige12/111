@@ -131,7 +131,7 @@ class MqttClient:
         payload = message.payload
 
         if self.config.mqtt_log_enabled:
-            logger.info(f"MQTT RECV [{topic}] <= {payload[:200]}")
+            logger.info(f"MQTT RECV [{topic}] <= {payload[:500]}")
 
         if topic == "/will_topic":
             return

@@ -110,11 +110,14 @@ def _logic_addr_18_to_ebr_23(logic_addr_18: str, res_sub_type: str = "01") -> st
     return f"{level}{area}031401{res_sub_type}{n}"
 
 
-def _build_stream_aux_data(stream_url: str, audio_codec: str) -> bytes:
+def _build_stream_aux_data(stream_url: str, audio_codec: str,
+                           f2_data: bytes = b"") -> bytes:
     """Build audio stream auxiliary data block for broadcast start.
 
-    Layout: aux_count(1B) + aux_type(1B: 2=audio) + aux_len(2B) + content
-    Content: protocol(1) + coding(1: 02=MPEG1-LII / 01=MP3) + PID(2) + reserved(9) + url(ASCII)
+    Layout: aux_count(1B) + aux[1](type 0x02 audio) [+ aux[2](type 0xF2 terminal)]
+
+    aux[1] 0x02: protocol(1) + coding(1: 02=MPEG1-LII / 01=MP3) + PID(2) + reserved(9) + url(ASCII)
+    aux[2] 0xF2: 仅当 f2_data 非空时添加, 由调用方构造完整 11B 内容
     """
     codec_byte = 0x02 if audio_codec == "MPEG1-LII" else 0x01
     url_bytes = stream_url.encode("ascii")
@@ -126,20 +129,26 @@ def _build_stream_aux_data(stream_url: str, audio_codec: str) -> bytes:
     content.extend(url_bytes)
 
     block = bytearray()
-    block.append(0x01)
-    block.append(0x02)
+    block.append(0x02 if f2_data else 0x01)       # aux_count = 1 or 2
+    block.append(0x02)                            # aux[1] type 0x02
     block.extend(struct.pack(">H", len(content)))
     block.extend(content)
+    if f2_data:
+        block.append(0xF2)                        # aux[2] type 0xF2
+        block.extend(struct.pack(">H", len(f2_data)))
+        block.extend(f2_data)
     return bytes(block)
 
 
-def _build_dexin_start_aux_data(stream_url: str, mac_bytes: bytes, audio_codec: str) -> bytes:
+def _build_dexin_start_aux_data(stream_url: str, mac_bytes: bytes, audio_codec: str,
+                               f2_data: bytes = b"") -> bytes:
     """Build dexin broadcast START auxiliary data block (2 entries).
 
     Layout: aux_count(1B=0x02) + aux[1](type 0x02 audio) + aux[2](type 0xF2 terminal)
 
     aux[1] 0x02: same as _build_stream_aux_data
-    aux[2] 0xF2: len=0x000B, data=06 + MAC(6B) + 01060000(4B) + 00(1B trailing?)
+    aux[2] 0xF2: f2_data 为空时默认 06 + MAC(6B) + 01060000 00;
+                 非空时直接使用调用方提供的内容
     """
     codec_byte = 0x02 if audio_codec == "MPEG1-LII" else 0x01
     url_bytes = stream_url.encode("ascii")
@@ -149,6 +158,9 @@ def _build_dexin_start_aux_data(stream_url: str, mac_bytes: bytes, audio_codec: 
     content.extend(b"\x00\x00")
     content.extend(b"\x00" * 9)
     content.extend(url_bytes)
+
+    if not f2_data:
+        f2_data = bytes([0x06]) + mac_bytes + bytes([0x01, 0x06, 0x00, 0x00, 0x00])
 
     block = bytearray()
     block.append(0x02)                          # aux_count = 2
@@ -157,8 +169,8 @@ def _build_dexin_start_aux_data(stream_url: str, mac_bytes: bytes, audio_codec: 
     block.extend(content)
     # aux[2] type 0xF2
     block.append(0xF2)
-    block.extend(struct.pack(">H", 11))          # len = 0x000B
-    block.extend(bytes([0x06]) + mac_bytes + bytes([0x01, 0x06, 0x00, 0x00, 0x00]))
+    block.extend(struct.pack(">H", len(f2_data)))
+    block.extend(f2_data)
     return bytes(block)
 
 
@@ -279,9 +291,29 @@ class MqttHandler:
 
         aux_data_list = []
         if stream_url:
-            # .sdp 结尾的流地址（平台标准开播）固定用 MPEG1-LII，不受 dexin_audio_codec 影响
-            codec = "MPEG1-LII" if stream_url.lower().endswith(".sdp") else self.config.dexin_audio_codec
-            aux_data_list.append(_build_stream_aux_data(stream_url, codec))
+            is_vendor_dexin = self.config.vendor.strip().lower() == "dexin"
+            is_dexin_trigger = (len(ebm_id) >= 35 and ebm_id[13:17] == "0314" and is_vendor_dexin)
+            codec = self.config.dexin_audio_codec if is_vendor_dexin else "MPEG1-LII"
+            f2 = b""
+            if is_dexin_trigger:
+                # IP话筒触发: 0xF2 = 区域等级(ebmId[0]) + 话筒MAC + 01060000
+                region_level = int(ebm_id[0])
+                mic_mac = bytes(6)
+                for target_ebr_id in target_list:
+                    src_conns = self.find_connections_by_ebr_id(str(target_ebr_id))
+                    for sc in src_conns:
+                        if getattr(sc, '_is_dexin', False):
+                            mic_hex = sc.physical_addr or ""
+                            if len(mic_hex) == 12:
+                                mic_mac = bytes.fromhex(mic_hex)
+                            break
+                    if mic_mac != bytes(6):
+                        break
+                f2 = bytes([region_level]) + mic_mac + bytes([0x01, 0x06, 0x00, 0x00])
+            elif is_vendor_dexin:
+                # 平台通用开播(vendor=dexin): 0xF2 内容=0000FF0000 (长度0005由代码自动写)
+                f2 = bytes([0x00, 0x00, 0xFF, 0x00, 0x00])
+            aux_data_list.append(_build_stream_aux_data(stream_url, codec, f2))
 
         data = BroadcastStartData(
             ebm_id=ebm_id,
@@ -311,13 +343,15 @@ class MqttHandler:
                 use_code = conn.logic_addr or target_code
                 sc = source_code or _build_source_object_code(use_code)
                 if getattr(conn, '_is_dexin', False):
-                    data_use = replace(data, event_type="00000")
+                    data_use = replace(data)
                     if stream_url:
                         mac_hex = conn.physical_addr or ""
                         mac_bytes = bytes.fromhex(mac_hex) if len(mac_hex) == 12 else bytes(6)
-                        codec = "MPEG1-LII" if stream_url.lower().endswith(".sdp") else self.config.dexin_audio_codec
+                        codec = self.config.dexin_audio_codec if is_vendor_dexin else "MPEG1-LII"
+                        # IP话筒触发(0314)用本终端MAC构造11字节F2; 平台通用用5字节固定值
+                        dexin_f2 = b"" if is_dexin_trigger else bytes([0x00, 0x00, 0xFF, 0x00, 0x00])
                         data_use.aux_data_list = [
-                            _build_dexin_start_aux_data(stream_url, mac_bytes, codec),
+                            _build_dexin_start_aux_data(stream_url, mac_bytes, codec, dexin_f2),
                         ]
                     else:
                         data_use.aux_data_list = []

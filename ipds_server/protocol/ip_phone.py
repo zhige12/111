@@ -164,15 +164,26 @@ def to_message_code35(ebm_id_30: str) -> str:
       例: "061245130200100001202606101910"
 
     Output (35 digits):
-      "6" + area(12) + "03140102" + seq(2) + date(12)
-      例: "64513020010000314010201202606101910"
+      level(1) + area(12) + "03140102" + seq(2) + date(12)
+      例: "54513020010000314010201202606101910"
+
+    level 计算同 _logic_addr_18_to_ebr_23:
+      region segments 非零越多 level 越高 (省/市/县/镇/村)
     """
     if len(ebm_id_30) != 30:
         return ebm_id_30
     area = ebm_id_30[4:16]
     seq = ebm_id_30[16:18]
     date = ebm_id_30[18:30]
-    return f"6{area}03140102{seq}{date}"
+
+    regions = [area[0:2], area[2:4], area[4:6], area[6:9], area[9:12]]
+    level = 1
+    for r in regions:
+        if int(r) == 0:
+            break
+        level += 1
+
+    return f"{level}{area}03140102{seq}{date}"
 
 
 def to_message_code30(ebm_id_35: str) -> str:
